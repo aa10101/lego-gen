@@ -1,0 +1,7 @@
+cadquery
+fastapi
+uvicorn[standard]
+pytest
+httpx
+playwright
+opencv-python-headless

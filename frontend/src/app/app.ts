@@ -1,0 +1,609 @@
+﻿import { AfterViewInit, Component, ElementRef, OnDestroy, ViewChild, inject, signal } from '@angular/core';
+import { HttpClient, HttpResponse } from '@angular/common/http';
+import { Subscription } from 'rxjs';
+import { FormsModule } from '@angular/forms';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import { API } from './api';
+import { ActivityPanel } from './activity-panel';
+import { errorDetail } from './activity.interceptor';
+import { ClientLogService } from './client-log.service';
+
+type Params = Record<string, number | boolean>;
+
+interface SetItem {
+  id: string;
+  name: string;
+  type: 'brick';
+  params: Params;
+}
+
+interface LegoSet {
+  version: 1;
+  name: string;
+  items: SetItem[];
+}
+
+interface BagInfo { id: string; label: string; parts: number; }
+interface LegoSetLookup { number: string; name: string; url: string; bags: BagInfo[]; }
+interface BagPart { part_id: string; color_id: number; color: string; name: string; quantity: number; params: Params | null; }
+interface LegoPartInfo { design_id: string; element_id: string; name: string; category: string | null; subcategory: string | null; image_url: string | null; images: string[]; url: string; source: 'db' | 'live'; saved_at: string; }
+/** Where the STL on screen came from. */
+interface StlOrigin { kind: 'LDraw' | 'Parametric' | 'Image-based'; source: 'db' | 'live'; savedAt: string | null; }
+/** Result of the image-based reconstruction (edge detection -> features -> parametric STL). */
+interface ImageModel {
+  part_id: string;
+  detected: Params;
+  features: { top_studs: number; top_studs_hollow: boolean; side_studs: number; side_studs_hollow: boolean };
+  measurements: Record<string, unknown>;
+  notes: string[];
+  photo: string;
+  edges_image: string;
+  detect_image: string;
+  stl_url: string;
+  source: 'db' | 'live';
+  saved_at: string;
+}
+
+interface Field {
+  key: string;
+  label: string;
+  step: number;
+  min?: number;
+}
+
+@Component({
+  selector: 'app-root',
+  imports: [FormsModule, ActivityPanel],
+  styleUrl: './app.css',
+  templateUrl: './app.html',
+})
+export class App implements AfterViewInit, OnDestroy {
+  private http = inject(HttpClient);
+  private clientLog = inject(ClientLogService);
+  protected readonly api = API;
+  @ViewChild('viewport', { static: true }) viewport!: ElementRef<HTMLDivElement>;
+
+  readonly sizeFields: Field[] = [
+    { key: 'studs_x', label: 'Studs X', step: 1, min: 1 },
+    { key: 'studs_y', label: 'Studs Y', step: 1, min: 1 },
+    { key: 'plates_high', label: 'Height (plates, 3 = brick)', step: 1, min: 1 },
+  ];
+  readonly printFields: Field[] = [
+    { key: 'clearance', label: 'Outer clearance / side (mm)', step: 0.01, min: 0 },
+    { key: 'stud_clearance', label: 'Stud radius clearance (mm)', step: 0.01, min: 0 },
+    { key: 'tube_clearance', label: 'Tube radius clearance (mm)', step: 0.01, min: 0 },
+    { key: 'wall_clearance', label: 'Wall compensation (mm)', step: 0.01, min: 0 },
+  ];
+  readonly dimFields: Field[] = [
+    { key: 'pitch', label: 'Stud pitch (mm)', step: 0.1 },
+    { key: 'plate_height', label: 'Plate height (mm)', step: 0.1 },
+    { key: 'stud_diameter', label: 'Stud diameter (mm)', step: 0.1 },
+    { key: 'stud_height', label: 'Stud height (mm)', step: 0.1 },
+    { key: 'wall_thickness', label: 'Wall thickness (mm)', step: 0.1 },
+    { key: 'top_thickness', label: 'Top thickness (mm)', step: 0.1 },
+    { key: 'tube_outer_diameter', label: 'Tube outer diameter (mm)', step: 0.01 },
+    { key: 'post_diameter', label: 'Center post diameter (mm)', step: 0.1 },
+    { key: 'stud_hole_diameter', label: 'Stud hole diameter (mm, 0 = solid)', step: 0.1, min: 0 },
+  ];
+
+  params: Params = {};
+  itemName = '1';
+  readonly setName = signal('My set');
+  readonly items = signal<SetItem[]>([]);
+  readonly selectedId = signal<string | null>(null);
+  readonly editingId = signal<string | null>(null);
+  readonly loading = signal(false);
+  readonly error = signal('');
+  private stlBlob: Blob | null = null;
+  private defaults: Params = {};
+
+  private renderer!: THREE.WebGLRenderer;
+  private scene = new THREE.Scene();
+  private camera = new THREE.PerspectiveCamera(40, 1, 0.1, 1000);
+  private controls!: OrbitControls;
+  /** What the viewer shows: the loaded STL mesh, or the error model. */
+  private mesh: THREE.Object3D | null = null;
+  /** Set when the last STL load failed; the viewer then shows the error model + this message. */
+  readonly stlError = signal('');
+  readonly stlReady = signal(false);
+  private raf = 0;
+  private resizeObs!: ResizeObserver;
+
+  ngAfterViewInit() {
+    const el = this.viewport.nativeElement;
+    this.renderer = new THREE.WebGLRenderer({ antialias: true });
+    this.renderer.setPixelRatio(window.devicePixelRatio);
+    el.appendChild(this.renderer.domElement);
+    this.scene.background = new THREE.Color(0x20232a);
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0x444455, 1.2));
+    const dir = new THREE.DirectionalLight(0xffffff, 2);
+    dir.position.set(30, -40, 60);
+    this.scene.add(dir);
+    this.scene.add(new THREE.GridHelper(120, 15, 0x555555, 0x333333).rotateX(Math.PI / 2));
+
+    this.camera.up.set(0, 0, 1); // Z up, matches CAD orientation
+    this.camera.position.set(40, -50, 35);
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+
+    this.resizeObs = new ResizeObserver(() => this.resize());
+    this.resizeObs.observe(el);
+    this.resize();
+    const loop = () => {
+      this.raf = requestAnimationFrame(loop);
+      this.controls.update();
+      this.renderer.render(this.scene, this.camera);
+    };
+    loop();
+
+    this.http.get<Params>(`${API}/api/defaults`).subscribe({
+      next: (d) => {
+        this.defaults = { ...d };
+        this.params = d;
+        this.itemName = this.defaultName();
+        this.generate();
+      },
+      error: () => this.error.set('Cannot reach backend at ' + API),
+    });
+  }
+
+  ngOnDestroy() {
+    cancelAnimationFrame(this.raf);
+    this.resizeObs?.disconnect();
+    this.renderer?.dispose();
+  }
+
+  private resize() {
+    const el = this.viewport.nativeElement;
+    const w = el.clientWidth, h = el.clientHeight;
+    if (!w || !h) return;
+    this.renderer.setSize(w, h);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+  }
+
+  /** Parametric STL. With a part id the backend stores it in / serves it from the DB. */
+  generate(p: Params = this.params, partId: string | null = null) {
+    this.clearModel();
+    this.stlOrigin.set(null);
+    this.loading.set(true);
+    this.error.set('');
+    const q = partId ? `?part_id=${encodeURIComponent(partId)}${this.refresh ? '&refresh=true' : ''}` : '';
+    this.stlSub?.unsubscribe(); // a newer request replaces whatever is still loading
+    this.stlSub = this.http.post(`${API}/api/brick.stl${q}`, p, { responseType: 'arraybuffer', observe: 'response' }).subscribe({
+      next: (res) => {
+        const buf = res.body!;
+        this.stlBlob = new Blob([buf], { type: 'model/stl' });
+        if (partId) this.stlOrigin.set(this.originFrom(res, 'Parametric'));
+        this.showGeometry(new STLLoader().parse(buf));
+        this.loading.set(false);
+      },
+      error: (e) => {
+        this.loading.set(false);
+        this.showErrorModel('Parametric STL', errorDetail(e, 'generation failed'));
+      },
+    });
+  }
+
+  private removeMesh() {
+    if (!this.mesh) return;
+    this.scene.remove(this.mesh);
+    this.mesh.traverse((o) => {
+      const m = o as THREE.Mesh;
+      m.geometry?.dispose();
+      (m.material as THREE.Material | undefined)?.dispose?.();
+    });
+    this.mesh = null;
+  }
+
+  /** Remove whatever is on screen and its download (called when a new item starts loading). */
+  private clearModel() {
+    this.removeMesh();
+    this.stlBlob = null;
+    this.stlName = null;
+    this.stlReady.set(false);
+    this.stlError.set('');
+  }
+
+  /** Show a loaded STL (callers set stlBlob / stlName before). */
+  private showGeometry(geo: THREE.BufferGeometry) {
+    this.removeMesh();
+    this.stlError.set('');
+    geo.computeVertexNormals();
+    this.mesh = new THREE.Mesh(
+      geo,
+      new THREE.MeshStandardMaterial({ color: 0xd32f2f, roughness: 0.45, metalness: 0.0 }),
+    );
+    this.scene.add(this.mesh);
+    this.stlReady.set(true);
+    this.frame(new THREE.Box3().setFromObject(this.mesh));
+  }
+
+  /**
+   * Failed STL load: show an "error STL" (grey slab with a red X) and the reason, so the
+   * previous item is never left on screen looking like the result.
+   */
+  private showErrorModel(what: string, reason: string) {
+    this.clearModel();
+    this.stlOrigin.set(null);
+    const g = new THREE.Group();
+    const slab = new THREE.Mesh(new THREE.BoxGeometry(24, 24, 3), new THREE.MeshStandardMaterial({ color: 0x555b66 }));
+    slab.position.z = 1.5;
+    g.add(slab);
+    const red = new THREE.MeshStandardMaterial({ color: 0xe53935, emissive: 0x5a0000 });
+    for (const angle of [Math.PI / 4, -Math.PI / 4]) {
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(30, 4, 4), red);
+      bar.rotation.z = angle;
+      bar.position.z = 5;
+      g.add(bar);
+    }
+    this.mesh = g;
+    this.scene.add(g);
+    this.frame(new THREE.Box3().setFromObject(g));
+    const msg = `${what} failed: ${reason}`;
+    this.stlError.set(msg);
+    this.error.set(msg);
+    this.clientLog.warn(msg);
+  }
+
+  /** Re-aim the camera so the whole object is visible, whatever its size. */
+  private frame(box: THREE.Box3) {
+    const center = box.getCenter(new THREE.Vector3());
+    const size = box.getSize(new THREE.Vector3()).length();
+    const dist = Math.max(size, 10) * 1.6;
+    const dir = new THREE.Vector3(0.6, -0.8, 0.55).normalize();
+    this.controls.target.copy(center);
+    this.camera.position.copy(center).addScaledVector(dir, dist);
+    this.camera.near = dist / 100;
+    this.camera.far = dist * 20;
+    this.camera.updateProjectionMatrix();
+    this.controls.update();
+  }
+
+  // ---- Import from brickbaginventory.com ----
+  legoSetNumber = '21349';
+  /** When set, part info / STL lookups bypass the DB, re-scrape the sites and update the DB. */
+  refresh = false;
+  readonly stlOrigin = signal<StlOrigin | null>(null);
+
+  private refreshQuery() {
+    return this.refresh ? '?refresh=true' : '';
+  }
+
+  private originFrom(res: HttpResponse<unknown>, kind: StlOrigin['kind']): StlOrigin {
+    return {
+      kind,
+      source: res.headers.get('X-Source') === 'db' ? 'db' : 'live',
+      savedAt: res.headers.get('X-Saved-At'),
+    };
+  }
+
+  /** ISO timestamp -> local short date/time */
+  savedLabel(iso: string | null): string {
+    if (!iso) return '';
+    const d = new Date(iso);
+    return isNaN(+d) ? iso : d.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
+  }
+  readonly legoSet = signal<LegoSetLookup | null>(null);
+  readonly bagLabel = signal('');
+  readonly bagParts = signal<BagPart[]>([]);
+  readonly importBusy = signal(false);
+  readonly importError = signal('');
+
+  findLegoSet() {
+    const n = this.legoSetNumber.trim();
+    if (!n) return;
+    this.importBusy.set(true);
+    this.importError.set('');
+    this.legoSet.set(null);
+    this.bagParts.set([]);
+    this.bagLabel.set('');
+    this.http.get<LegoSetLookup>(`${API}/api/lego-sets/${encodeURIComponent(n)}`).subscribe({
+      next: (s) => {
+        this.legoSet.set(s);
+        this.importBusy.set(false);
+      },
+      error: (e) => this.importFail(e),
+    });
+  }
+
+  selectBag(label: string) {
+    this.bagLabel.set(label);
+    this.bagParts.set([]);
+    const s = this.legoSet();
+    if (!s || !label) return;
+    this.importBusy.set(true);
+    this.importError.set('');
+    this.http
+      .get<{ parts: BagPart[] }>(`${API}/api/lego-sets/${s.number}/bags/${encodeURIComponent(label)}`)
+      .subscribe({
+        next: (r) => {
+          this.bagParts.set(r.parts);
+          this.importBusy.set(false);
+        },
+        error: (e) => this.importFail(e),
+      });
+  }
+
+  readonly selectedPart = signal<BagPart | null>(null);
+  readonly legoInfo = signal<LegoPartInfo | null>(null);
+  readonly legoInfoBusy = signal(false);
+  readonly legoInfoError = signal('');
+
+  get supportedCount() {
+    return this.bagParts().filter((p) => p.params).length;
+  }
+
+  private stlSub?: Subscription;
+  private infoSub?: Subscription;
+
+  viewPart(p: BagPart) {
+    this.infoSub?.unsubscribe(); // drop responses for the previously selected part
+    this.selectedPart.set(p);
+    this.imageModel.set(null);
+    this.fallbackNote.set('');
+    this.legoInfo.set(null);
+    this.legoInfoError.set('');
+    if (p.params) {
+      this.params = { ...this.defaults, ...p.params };
+      this.itemName = `${p.part_id} ${p.name}`;
+    }
+    this.showLdraw(p);
+    this.legoInfoBusy.set(true);
+    this.infoSub = this.http.get<LegoPartInfo>(`${API}/api/lego-parts/${encodeURIComponent(p.part_id)}${this.refreshQuery()}`).subscribe({
+      next: (i) => {
+        this.legoInfo.set(i);
+        this.legoInfoBusy.set(false);
+      },
+      error: (e) => {
+        this.legoInfoError.set(e?.error?.detail ?? 'lego.com lookup failed');
+        this.legoInfoBusy.set(false);
+      },
+    });
+  }
+
+  readonly viewSource = signal<'ldraw' | 'parametric' | 'image'>('ldraw');
+  readonly imageModel = signal<ImageModel | null>(null);
+  readonly fallbackNote = signal('');
+
+  /** Image-based reconstruction: lego.com photo -> edges -> detected features -> STL. */
+  showImageModel(p: BagPart) {
+    this.viewSource.set('image');
+    this.clearModel();
+    this.stlOrigin.set(null);
+    this.imageModel.set(null);
+    this.loading.set(true);
+    this.error.set('');
+    const q = new URLSearchParams({ name: p.name });
+    if (this.refresh) q.set('refresh', 'true');
+    this.stlSub?.unsubscribe();
+    this.stlSub = this.http
+      .get<ImageModel>(`${API}/api/image-model/${encodeURIComponent(p.part_id)}?${q}`)
+      .subscribe({
+        next: (m) => {
+          this.imageModel.set(m);
+          this.stlSub = this.http.get(`${API}${m.stl_url}`, { responseType: 'arraybuffer' }).subscribe({
+            next: (buf) => {
+              this.stlBlob = new Blob([buf], { type: 'model/stl' });
+              this.stlName = `${p.part_id}_image.stl`;
+              this.stlOrigin.set({ kind: 'Image-based', source: m.source, savedAt: m.saved_at });
+              this.showGeometry(new STLLoader().parse(buf));
+              this.loading.set(false);
+            },
+            error: (e) => {
+              this.loading.set(false);
+              this.showErrorModel('Image-based STL', errorDetail(e, 'could not be loaded'));
+            },
+          });
+        },
+        error: (e) => {
+          this.loading.set(false);
+          this.showErrorModel('Image-based reconstruction', errorDetail(e, 'failed'));
+        },
+      });
+  }
+  private stlName: string | null = null;
+
+  showLdraw(p: BagPart) {
+    this.viewSource.set('ldraw');
+    this.clearModel();
+    this.stlOrigin.set(null);
+    this.loading.set(true);
+    this.error.set('');
+    const url = `${API}/api/ldraw/${encodeURIComponent(p.part_id)}.stl${this.refreshQuery()}`;
+    this.stlSub?.unsubscribe();
+    this.stlSub = this.http.get(url, { responseType: 'arraybuffer', observe: 'response' }).subscribe({
+      next: (res) => {
+        const buf = res.body!;
+        this.stlBlob = new Blob([buf], { type: 'model/stl' });
+        this.stlName = `${p.part_id}_ldraw.stl`;
+        this.stlOrigin.set(this.originFrom(res, 'LDraw'));
+        this.showGeometry(new STLLoader().parse(buf));
+        this.loading.set(false);
+      },
+      error: (e) => {
+        const msg = errorDetail(e, 'LDraw model not available');
+        this.loading.set(false);
+        if (/not in the LDraw library/i.test(msg)) {
+          // R7.2: not every part has an LDraw model -> use the image-based reconstruction
+          this.fallbackNote.set(`${msg}. Using the image-based reconstruction instead.`);
+          this.showImageModel(p);
+          return;
+        }
+        this.showErrorModel('LDraw STL', msg);
+      },
+    });
+  }
+
+  showParametric(p: BagPart) {
+    if (!p.params) return;
+    this.viewSource.set('parametric');
+    this.params = { ...this.defaults, ...p.params };
+    this.itemName = `${p.part_id} ${p.name}`;
+    this.generate(this.params, p.part_id);
+  }
+
+  addPartToSet(p: BagPart) {
+    if (!p.params) return;
+    this.items.update((l) => [
+      ...l,
+      {
+        id: crypto.randomUUID(),
+        name: `${p.part_id} ${p.name}`,
+        type: 'brick',
+        params: { ...this.defaults, ...p.params },
+      },
+    ]);
+  }
+
+  addAllSupportedToSet() {
+    this.bagParts().forEach((p) => this.addPartToSet(p));
+  }
+
+  private importFail(e: any) {
+    this.importError.set(e?.error?.detail ?? 'Lookup failed');
+    this.importBusy.set(false);
+  }
+
+  downloadBagIds() {
+    const s = this.legoSet();
+    if (!s) return;
+    const rows = ['part_id,color_id,color,name,quantity'].concat(
+      this.bagParts().map((p) => [p.part_id, p.color_id, p.color, p.name, p.quantity].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')),
+    );
+    this.downloadBlob(new Blob([rows.join('\n')], { type: 'text/csv' }), `lego-${s.number}-bag-${this.bagLabel()}.csv`);
+  }
+
+  // ---- Set management ----
+  private defaultName(p: Params = this.params) {
+    return `${p['studs_x']}x${p['studs_y']} ${Number(p['plates_high']) === 1 ? 'plate' : 'brick'}`;
+  }
+
+  addToSet() {
+    const item: SetItem = {
+      id: crypto.randomUUID(),
+      name: this.itemName.trim() || this.defaultName(),
+      type: 'brick',
+      params: { ...this.params },
+    };
+    this.items.update((l) => [...l, item]);
+    this.selectedId.set(item.id);
+  }
+
+  select(item: SetItem) {
+    this.selectedId.set(item.id);
+    this.generate(item.params);
+  }
+
+  edit(item: SetItem) {
+    this.editingId.set(item.id);
+    this.selectedId.set(item.id);
+    this.params = { ...item.params };
+    this.itemName = item.name;
+    this.generate();
+  }
+
+  saveToSet() {
+    const id = this.editingId();
+    if (!id) return;
+    const name = this.itemName.trim() || this.defaultName();
+    this.items.update((l) => l.map((i) => (i.id === id ? { ...i, name, params: { ...this.params } } : i)));
+  }
+
+  cancelEdit() {
+    this.editingId.set(null);
+  }
+
+  remove(item: SetItem) {
+    this.items.update((l) => l.filter((i) => i.id !== item.id));
+    if (this.editingId() === item.id) this.editingId.set(null);
+    if (this.selectedId() === item.id) this.selectedId.set(null);
+  }
+
+  async saveSet() {
+    const data: LegoSet = { version: 1, name: this.setName(), items: this.items() };
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const fileName = `${this.setName().trim().replace(/[\\/:*?"<>|]+/g, '_') || 'set'}.json`;
+    const w = window as any;
+    try {
+      if (w.showSaveFilePicker) {
+        const h = await w.showSaveFilePicker({
+          suggestedName: fileName,
+          types: [{ description: 'Lego set', accept: { 'application/json': ['.json'] } }],
+        });
+        const ws = await h.createWritable();
+        await ws.write(blob);
+        await ws.close();
+      } else {
+        this.downloadBlob(blob, fileName);
+      }
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') this.error.set('Saving set failed: ' + e);
+    }
+  }
+
+  async loadSet(fallbackInput: HTMLInputElement) {
+    const w = window as any;
+    if (!w.showOpenFilePicker) {
+      fallbackInput.click();
+      return;
+    }
+    try {
+      const [h] = await w.showOpenFilePicker({
+        types: [{ description: 'Lego set', accept: { 'application/json': ['.json'] } }],
+      });
+      this.applySetJson(await (await h.getFile()).text());
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') this.error.set('Loading set failed: ' + e);
+    }
+  }
+
+  async loadSetFromInput(ev: Event) {
+    const input = ev.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (file) this.applySetJson(await file.text());
+    input.value = '';
+  }
+
+  private applySetJson(text: string) {
+    try {
+      const d = JSON.parse(text);
+      if (!d || !Array.isArray(d.items)) throw new Error('not a set file');
+      const items: SetItem[] = d.items.map((i: any) => ({
+        id: crypto.randomUUID(),
+        name: String(i.name ?? 'item'),
+        type: 'brick',
+        params: { ...(i.params ?? {}) },
+      }));
+      this.setName.set(String(d.name ?? 'My set'));
+      this.items.set(items);
+      this.editingId.set(null);
+      this.selectedId.set(null);
+      this.error.set('');
+      if (items.length) this.select(items[0]);
+    } catch (e) {
+      this.error.set('Invalid set file: ' + e);
+    }
+  }
+
+  private downloadBlob(blob: Blob, name: string) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }
+
+  download() {
+    if (!this.stlBlob) return;
+    this.downloadBlob(this.stlBlob, this.stlName ?? `brick_${this.params['studs_x']}x${this.params['studs_y']}_${this.params['plates_high']}p.stl`);
+  }
+}
+
+
+
+
+
+

@@ -1,0 +1,12 @@
+backend/.venv/
+__pycache__/
+.pytest_cache/
+frontend/dist/
+frontend/.angular/
+frontend/node_modules/
+backend/.cache/
+backend/data/
+logs/
+
+# lego.com product photos used as local test fixtures (copyrighted, not redistributed)
+backend/tests/data/*.png

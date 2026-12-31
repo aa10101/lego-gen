@@ -1,0 +1,191 @@
+﻿<aside class="panel">
+  <h1>Lego Brick Generator</h1>
+
+  <section class="set">
+    <h2>Set</h2>
+    <label>Set name
+      <input type="text" [ngModel]="setName()" (ngModelChange)="setName.set($event)" />
+    </label>
+    <div class="actions">
+      <button (click)="saveSet()">Save set…</button>
+      <button (click)="loadSet(fileInput)">Load set…</button>
+      <input #fileInput type="file" accept=".json,application/json" hidden (change)="loadSetFromInput($event)" />
+    </div>
+    <ul class="items">
+      @for (it of items(); track it.id) {
+        <li [class.selected]="it.id === selectedId()" [class.editing]="it.id === editingId()">
+          <button class="link" (click)="select(it)">{{ it.name }}</button>
+          <button (click)="edit(it)">Edit</button>
+          <button (click)="remove(it)" title="Remove from set">✕</button>
+        </li>
+      } @empty {
+        <li class="empty">No items yet. Configure a brick below and add it.</li>
+      }
+    </ul>
+  </section>
+
+  <section class="set">
+    <h2>Import from Brick Bag Inventory</h2>
+    <label>LEGO set number
+      <input type="text" [(ngModel)]="legoSetNumber" (keydown.enter)="findLegoSet()" placeholder="e.g. 21349" />
+    </label>
+    <div class="actions">
+      <button (click)="findLegoSet()" [disabled]="importBusy()">{{ importBusy() ? 'Working…' : 'Find bags' }}</button>
+    </div>
+    <label class="check" title="Part info and STL files are saved in the local DB. Tick to fetch them again from the websites and update the DB.">
+      <input type="checkbox" [(ngModel)]="refresh" /> Refresh from websites (update saved DB records)
+    </label>
+    @if (legoSet(); as s) {
+      <p class="hint">{{ s.number }} {{ s.name }}</p>
+      <label>Bag
+        <select [ngModel]="bagLabel()" (ngModelChange)="selectBag($event)">
+          <option value="">Select a bag…</option>
+          @for (b of s.bags; track b.id) {
+            <option [value]="b.label">Bag {{ b.label }} ({{ b.parts }} parts)</option>
+          }
+        </select>
+      </label>
+    }
+    @if (bagParts().length) {
+      <div class="parts">
+        <table>
+          <thead><tr><th>ID</th><th>Color</th><th>Part</th><th>Qty</th></tr></thead>
+          <tbody>
+            @for (p of bagParts(); track $index) {
+              <tr [class.unsupported]="!p.params" [class.picked]="selectedPart() === p" (click)="viewPart(p)"><td>{{ p.part_id }}</td><td>{{ p.color }}</td><td>{{ p.name }}</td><td>{{ p.quantity }}</td></tr>
+            }
+          </tbody>
+        </table>
+      </div>
+      <p class="hint">Click a part to see it in 3D ({{ supportedCount }} of {{ bagParts().length }} supported yet; grey = not yet).</p>
+      @if (selectedPart(); as sp) {
+        <div class="partcard">
+          <strong>{{ sp.part_id }} {{ sp.name }}</strong>
+          @if (legoInfoBusy()) { <div class="hint">Looking up lego.com…</div> }
+          @if (legoInfo(); as li) {
+            <div class="origin">
+              Info:
+              @if (li.source === 'db') {
+                <span class="src db" title="Loaded from the local DB; tick 'Refresh from websites' to update">from DB · saved {{ savedLabel(li.saved_at) }}</span>
+              } @else {
+                <span class="src live">live from lego.com · saved to DB</span>
+              }
+            </div>
+            <div class="lego">
+              @if (li.image_url) { <img [src]="api + li.image_url" alt="" width="80" height="80" /> }
+              <div>
+                <div>{{ li.name }}</div>
+                <div class="hint">{{ li.category }} / {{ li.subcategory }}</div>
+                <a [href]="li.url" target="_blank" rel="noopener">lego.com</a>
+              </div>
+            </div>
+          }
+          @if (legoInfoError()) { <div class="error">{{ legoInfoError() }}</div> }
+          @if (stlOrigin(); as o) {
+            <div class="origin">
+              {{ o.kind }} STL:
+              @if (o.source === 'db') {
+                <span class="src db">from DB · saved {{ savedLabel(o.savedAt) }}</span>
+              } @else {
+                <span class="src live">{{ o.kind === 'LDraw' ? 'live from LDraw' : 'generated' }} · saved to DB</span>
+              }
+            </div>
+          }
+          @if (fallbackNote()) { <div class="note">{{ fallbackNote() }}</div> }
+          <div class="actions">
+            <button (click)="showLdraw(sp)" [class.on]="viewSource() === 'ldraw'">LDraw model</button>
+            <button (click)="showImageModel(sp)" [class.on]="viewSource() === 'image'" title="Edge detection on the lego.com photo, rebuilt with standard LEGO dimensions">From image</button>
+            <button (click)="showParametric(sp)" [disabled]="!sp.params" [class.on]="viewSource() === 'parametric'" [title]="sp.params ? '' : 'No parametric definition from the name'">Parametric</button>
+          </div>
+          @if (viewSource() === 'image' && imageModel(); as m) {
+            <div class="imgmodel">
+              <div class="thumbs">
+                <figure><img [src]="api + m.photo" alt="" /><figcaption>photo</figcaption></figure>
+                <figure><img [src]="api + m.edges_image" alt="" /><figcaption>edges</figcaption></figure>
+                <figure><img [src]="api + m.detect_image" alt="" /><figcaption>detected</figcaption></figure>
+              </div>
+              <div>
+                {{ m.detected['studs_x'] }}x{{ m.detected['studs_y'] }}, {{ m.detected['plates_high'] }} plate(s) high ·
+                top studs {{ m.features.top_studs }}{{ m.features.top_studs_hollow ? ' (hollow)' : '' }} ·
+                side studs {{ m.features.side_studs }}{{ m.features.side_studs_hollow ? ' (hollow)' : '' }}
+                @if (m.detected['side_studs']) { at {{ m.detected['side_stud_z'] }} mm }
+              </div>
+              @for (n of m.notes; track $index) { <div class="note">{{ n }}</div> }
+            </div>
+          }
+          @if (sp.params) { <button (click)="addPartToSet(sp)">Add parametric part to set</button> }
+        </div>
+      }
+      <div class="actions">
+        <button (click)="addAllSupportedToSet()" [disabled]="!supportedCount">Add all supported to set</button>
+        <button (click)="downloadBagIds()">Download IDs (CSV)</button>
+      </div>
+    }
+    @if (importError()) { <p class="error">{{ importError() }}</p> }
+  </section>
+
+  <h2>Editor @if (editingId()) { <span class="badge">editing set item</span> }</h2>
+  <label>Item name
+    <input type="text" [(ngModel)]="itemName" />
+  </label>
+  <h2>Size</h2>
+  @for (f of sizeFields; track f.key) {
+    <label>{{ f.label }}
+      <input type="number" [(ngModel)]="params[f.key]" [step]="f.step" [attr.min]="f.min ?? null" />
+    </label>
+  }
+  <label class="check"><input type="checkbox" [(ngModel)]="params['hollow']" /> Hollow underside</label>
+  <label class="check"><input type="checkbox" [(ngModel)]="params['studs']" /> Studs</label>
+
+  <h2>Print tolerances (Bambu Lab X2D defaults)</h2>
+  @for (f of printFields; track f.key) {
+    <label>{{ f.label }}
+      <input type="number" [(ngModel)]="params[f.key]" [step]="f.step" [attr.min]="f.min ?? null" />
+    </label>
+  }
+
+  <details>
+    <summary>Lego dimensions</summary>
+    @for (f of dimFields; track f.key) {
+      <label>{{ f.label }}
+        <input type="number" [(ngModel)]="params[f.key]" [step]="f.step" [attr.min]="f.min ?? null" />
+      </label>
+    }
+  </details>
+
+  <div class="actions">
+    <button (click)="generate()" [disabled]="loading()">{{ loading() ? 'Generating…' : 'Generate' }}</button>
+    <button (click)="download()" [disabled]="loading() || !stlReady()" [title]="stlReady() ? '' : 'No valid STL loaded'">Download STL</button>
+  </div>
+  <div class="actions">
+    @if (editingId()) {
+      <button (click)="saveToSet()">Save back to set</button>
+      <button (click)="cancelEdit()">Stop editing</button>
+    }
+    <button (click)="addToSet()">Add to set</button>
+  </div>
+  @if (error()) { <p class="error">{{ error() }}</p> }
+  <p class="hint">Drag to rotate, scroll to zoom, right-drag to pan.</p>
+</aside>
+<div class="viewport" #viewport>
+  @if (loading()) { <div class="overlay">Loading…</div> }
+  @if (stlError() && !loading()) {
+    <div class="stl-error" role="alert">
+      <strong>No STL</strong>
+      <span>{{ stlError() }}</span>
+    </div>
+  }
+  @if (stlOrigin(); as o) {
+    <div class="overlay origin-badge" [class.db]="o.source === 'db'">
+      {{ o.kind }} STL · {{ o.source === 'db' ? 'from DB (saved ' + savedLabel(o.savedAt) + ')' : 'live · saved to DB' }}
+    </div>
+  }
+</div>
+<app-activity-panel />
+
+
+
+
+
+
+

@@ -1,0 +1,41 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Backend (FastAPI)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "uvicorn",
+      "args": ["app.main:app", "--reload", "--reload-dir", "app", "--port", "8000"],
+      "cwd": "${workspaceFolder}/backend",
+      "python": "${workspaceFolder}/backend/.venv/Scripts/python.exe",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Frontend (Angular)",
+      "type": "node-terminal",
+      "request": "launch",
+      "command": "npm.cmd start",
+      "cwd": "${workspaceFolder}/frontend"
+    },
+    {
+      "name": "Browser (localhost:4200)",
+      "type": "chrome",
+      "request": "launch",
+      "url": "http://localhost:4200",
+      "webRoot": "${workspaceFolder}/frontend"
+    }
+  ],
+  "compounds": [
+    {
+      "name": "Full app (backend + frontend)",
+      "configurations": ["Backend (FastAPI)", "Frontend (Angular)"],
+      "stopAll": true
+    },
+    {
+      "name": "Full app + browser",
+      "configurations": ["Backend (FastAPI)", "Frontend (Angular)", "Browser (localhost:4200)"],
+      "stopAll": true
+    }
+  ]
+}

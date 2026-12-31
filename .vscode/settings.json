@@ -1,0 +1,54 @@
+﻿{
+  "python.defaultInterpreterPath": "${workspaceFolder}/backend/.venv/Scripts/python.exe",
+  "workbench.colorCustomizations": {
+    "titleBar.activeBackground": "#1F3A4D",
+    "titleBar.activeForeground": "#E3F2F9",
+    "titleBar.inactiveBackground": "#172B39",
+    "titleBar.inactiveForeground": "#86A8BA",
+
+    "activityBar.background": "#1B3242",
+    "activityBar.foreground": "#BCDDEB",
+    "activityBar.activeBorder": "#6FC3E0",
+
+    "sideBar.background": "#172B39",
+    "sideBar.foreground": "#BCDDEB",
+    "sideBarSectionHeader.background": "#1F3A4D",
+    "sideBarTitle.foreground": "#6FC3E0",
+
+    "editor.background": "#122431",
+    "editor.foreground": "#D6E9F1",
+    "editorGroupHeader.tabsBackground": "#172B39",
+
+    "tab.activeBackground": "#1F3A4D",
+    "tab.activeForeground": "#E3F2F9",
+    "tab.inactiveBackground": "#172B39",
+    "tab.inactiveForeground": "#86A8BA",
+    "tab.activeBorderTop": "#6FC3E0",
+
+    "statusBar.background": "#2F5C75",
+    "statusBar.foreground": "#E3F2F9",
+    "statusBar.debuggingBackground": "#3F7E9E",
+
+    "terminal.background": "#122431",
+    "terminal.foreground": "#BCDDEB",
+
+    "panel.background": "#172B39",
+    "panel.border": "#2F5C75",
+
+    "focusBorder": "#6FC3E0",
+    "button.background": "#3A7391",
+    "button.foreground": "#FFFFFF",
+    "button.hoverBackground": "#3F7E9E",
+
+    "input.background": "#1B3242",
+    "input.foreground": "#E3F2F9",
+    "input.border": "#3A7391",
+
+    "list.activeSelectionBackground": "#2F5C75",
+    "list.activeSelectionForeground": "#FFFFFF",
+    "list.hoverBackground": "#1F3A4D",
+
+    "scrollbarSlider.background": "#3F7E9E66",
+    "scrollbarSlider.hoverBackground": "#6FC3E099"
+  }
+}

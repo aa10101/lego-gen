@@ -1,0 +1,185 @@
+## General requirements
+G1.1) this will be a Python backend Angular frontend application
+G1.2) the goal of the tool is to generate standard Lego brick STL files for 3d pinting
+G1.2.1) will use a parametric 3d modeling library to generate the stl
+G1.2.2) the 3d printing relateted clearance and other paramters will need to be adjustable, and start values with reasonable default for a bambu labs X2D 3d pronter
+G1.3) the UI will allow the 3d rotation of he generated bricks
+
+## managing sets
+G2.1) add a capability to save configured bricks into a set
+G2.1.1) the set should allow the name of the set to be set and changed
+G2.2) add a set view which will show the generated brick when the item from the set is selected
+G2.3) when an edit button is selected allow the set item to be edited with theG1 type editor.
+G2.4) add a save back to set function
+G2.5) add a save set function which will pop up a folder and file selector and save the data to a json file
+G2.6) add a load set function
+
+## Loading data from sites
+G3.1) the www.brickbaginventory.com has sets for example /set/21349-1 use the playwright mcp to access the site
+G3.1.1) the site lists the bag inventories and the bags for a specific lego-set (e.g 21349)
+G3.1.2) Allow the downloading of the lego IDs for each bag
+G3.2) after the Lego ID was found find out from the form of the lego item (it may be more then just a squere brick)
+G3.2.1) gather info from lego or other sites to get the 3d  info of the lego item
+G3.2.2) create a parameteric definition of a stl file for the lego item.
+G3.2.3) allow the saving of the back items as sets into the app.
+## Detailed requirements
+Status tags: [done] implemented and tested, [partial] partly implemented, [planned] agreed but not built yet.
+
+### R1 Parametric brick generation [done]
+R1.1) The backend generates STL files with the CadQuery parametric modeling library (replaces the initially installed build123d).
+R1.2) Supported shapes
+R1.2.1) Rectangular bricks, plates and tiles from 1x1 up to 16x16 studs.
+R1.2.2) Height is set in plates: 1 = plate/tile, 3 = brick, up to 12 plates.
+R1.2.3) Round bricks, plates and tiles (N x N), with a center tube for 2x2 and larger.
+R1.2.4) Hollow underside with tubes for parts at least 2 studs wide, and center posts for 1-wide parts.
+R1.2.5) Studs can be switched off (tiles) and can optionally have a hole through them.
+R1.3) Standard LEGO dimensions are editable: stud pitch 8.0 mm, plate height 3.2 mm, stud diameter 4.8 mm, stud height 1.7 mm, wall 1.2 mm, top 1.0 mm, tube outer diameter 6.51 mm, center post 3.2 mm.
+R1.4) 3D printing tolerances are adjustable, with defaults for a Bambu Lab X2D with a 0.4 mm nozzle
+R1.4.1) Outer clearance per side 0.1 mm.
+R1.4.2) Stud radius clearance 0.05 mm.
+R1.4.3) Tube radius clearance 0.1 mm.
+R1.4.4) Wall compensation 0 mm.
+R1.4.5) The defaults are estimates and should be tuned after a test print.
+R1.5) Invalid combinations (e.g. walls thicker than the brick) are rejected with a readable error message.
+R1.6) The STL can be downloaded from the UI ("Download STL").
+
+### R2 3D viewer [done]
+R2.1) The generated part is shown in a 3D view (three.js) that can be rotated (drag), zoomed (scroll) and panned (right-drag).
+R2.2) The camera re-frames automatically so any part size fits the view.
+R2.3) A "Loading…" overlay is shown while an STL is being fetched or generated.
+R2.4) A badge in the viewer corner shows where the displayed STL came from (LDraw or parametric, from DB or live), see R10.
+R2.5) The page fills the window without scrollbars; settings on the left, viewer on the right.
+R2.6) When a new item starts loading, the previous item is removed from the viewer, so an old part is never shown as the result of a new request.
+R2.7) When an STL cannot be loaded or generated (LDraw, image-based or parametric, including timeouts), the viewer shows an error STL
+R2.7.1) The error model is a grey slab with a red X.
+R2.7.2) A red "No STL" box over the viewer gives the reason (e.g. "Parametric STL failed: wall_thickness too large for this brick size").
+R2.7.3) "Download STL" is disabled while no valid STL is loaded.
+R2.7.4) The failure is written to the frontend log (R8.9).
+
+### R3 Set management [done]
+R3.1) Configured bricks can be added to a named set ("Add to set"); each item has an editable name.
+R3.2) The set name can be set and changed.
+R3.3) The set view lists the items; selecting an item shows its brick in the 3D viewer.
+R3.4) "Edit" loads an item into the G1 editor; "Save back to set" writes the changes back; "Stop editing" leaves edit mode.
+R3.5) Items can be removed from the set.
+R3.6) Save set
+R3.6.1) "Save set…" opens a folder and file picker and writes the set as JSON.
+R3.6.2) Browsers without the file picker API fall back to a normal download.
+R3.7) Load set
+R3.7.1) "Load set…" opens a file picker and reads a set JSON file.
+R3.7.2) Invalid files are rejected with an error message.
+
+### R4 Download of bag inventories from brickbaginventory.com [done]
+R4.1) The set is found like a user would: open www.brickbaginventory.com, type the set number (e.g. 21349) into the search box and open the single matching set.
+R4.2) The LEGO set number is entered in the UI; "Find bags" lists the set name and its bags.
+R4.3) The bag is selectable from a dropdown (e.g. Bag 12), showing each bag's part count.
+R4.4) The parts of the selected bag are listed with LEGO part ID, color, name and quantity.
+R4.5) The part IDs of a bag can be downloaded as CSV ("Download IDs (CSV)").
+R4.6) Set and bag lists are cached in memory for one hour.
+R4.7) Parts can be added to the app's set (G3.2.3)
+R4.7.1) "Add parametric part to set" for the selected part.
+R4.7.2) "Add all supported to set" for every bag part that has a parametric definition.
+
+### R5 Browser automation [done]
+R5.1) Websites are accessed with Playwright driving the installed Chrome (or Edge as fallback); no separate browser download.
+R5.2) The scraping browser opens as a visible window by default so the user can watch it; LEGO_SCRAPER_HEADLESS=1 hides it.
+R5.2.1) The visible browser never becomes the active window: it runs in the background, visible but possibly covered by other windows.
+R5.2.2) On Windows, the new Chrome/Edge windows are moved to the bottom of the window stack without activating them, and the window the user was working in gets the focus back (windows are matched by class and by chrome.exe/msedge.exe process, because Electron apps such as VS Code and Kiro use the same window class).
+R5.2.3) Verified with a lego.com lookup: without this, Chrome took the focus in 20 of 28 samples; with it, the user's window stayed active in 34 of 34.
+R5.3) Popups are closed automatically
+R5.3.1) A sweep after every page load clicks away cookie banners, age gates and modals.
+R5.3.2) Playwright locator handlers close popups that appear later and would block a click.
+R5.3.3) Cookie banners are answered with the most restrictive option ("Reject All" / necessary only) when offered.
+R5.3.4) Verified popups: lego.com "Privacy preferences" dialog, brickbaginventory.com "Help us keep building inventories" modal.
+R5.4) lego.com is accessed through a persistent browser session (profile in backend/.cache) so cookies and consent are kept; images are downloaded inside that session.
+R5.5) Each site has its own browser lock (brickbaginventory.com, lego.com, LDraw), so lookups on different sites run in parallel; only one browser per site runs at a time.
+R5.5.1) Waiting for a site's browser counts against the time limit (R5.7); a busy browser gives a "busy, try again" error instead of an open-ended wait.
+R5.6) The Playwright MCP server is configured in .kiro/settings/mcp.json for exploring sites during development.
+R5.7) Time limits: no web request may wait more than 20 s
+R5.7.1) The UI ends every API call after 20 s and shows "No response within 20 s".
+R5.7.2) Each backend call to an external site runs under one time budget (LEGO_WEB_TIMEOUT_S, default 15 s) that covers waiting for the browser, page loads, waits and downloads; with about 3 s to close the browser the API answer stays under 20 s.
+R5.7.3) When the budget runs out the API answers HTTP 504 with the step that timed out; the result is not stored in the DB.
+R5.8) Errors reported by a site (e.g. the LDraw app's "Failed to fetch" status) end the wait at once with that message instead of waiting for the time limit.
+R5.9) The LDraw site is driven with a fresh browser for each export (3-4 s); a persistent profile kept a stale offline cache of the web app and made every part fail.
+
+### R6 Part identification on lego.com [done]
+R6.1) Each part is looked up by its ID on www.lego.com/pick-and-build/pick-a-brick.
+R6.2) The official name, category, subcategory and element ID are captured.
+R6.3) The product images are downloaded from the item through the browser session
+R6.3.1) Image views are fetched in order; the first placeholder image (about 7.5 KB) ends the list.
+R6.3.2) In practice lego.com provides one photo per element.
+R6.4) The part card in the UI shows the image, official name, category and a link to lego.com.
+
+### R7 3D geometry of LEGO items and STL creation [partial: more part families in R7.5]
+R7.1) The 3D shape of a part is found in this order
+R7.1.1) LDraw model, exported as STL through crispstrobe.github.io/ldraw-stl/#part=<id>. [done]
+R7.1.2) Parametric definition derived from the part name (e.g. "Plate 1 x 8", "Brick, Round 2 x 2"). [done for plain bricks, plates, tiles and rounds]
+R7.1.3) Image-based reconstruction for parts that have no LDraw model; used automatically when LDraw has no model, and on demand with the "From image" button. [done for top studs, side studs, hollow/solid studs, bricks/plates/tiles]
+R7.2) Not every part ID has an LDraw result; a missing LDraw model is recorded so the lookup is not repeated, and the alternative method (R7.1.3) must be used.
+R7.2.1) "Missing" is decided from the LDraw library index (library/files.json), never from a page timeout; timeouts are temporary errors (HTTP 503) and are not stored.
+R7.2.2) Older "missing" records are re-checked against the index and fetched if the part is listed.
+R7.2.3) The LDraw page is ready when its model title element (#model-title) shows "<part id>:"; searching the whole page for that text could match a hidden element and wait until the time limit (this made 3062 hang for 124 s).
+R7.2.4) A title without description (e.g. "3062:") is logged as a warning: the part is probably an alias or moved part.
+R7.3) The UI lets the user switch between the "LDraw model" and the "Parametric" view of a part; parts without a parametric definition are greyed out in the bag list.
+R7.4) Image-based reconstruction [done]
+R7.4.1) Find the item on lego.com by its ID and download its images (R6.3).
+R7.4.2) Run an edge detection algorithm (e.g. OpenCV Canny) on the images.
+R7.4.3) Use the edges, the standard LEGO dimensions (8 mm stud pitch, 3.2 mm plate height) and the stud counts from the part name to reconstruct a parametric 3D shape.
+R7.4.4) Generate the STL from that parametric shape.
+R7.4.5) Because only one angled photo is available, hidden features (underside, tubes, pin holes) come from the standard LEGO construction rules, not from the image.
+R7.4.6) Studs are found as ellipses on the edge image: horizontal major axis = top stud, tilted = side stud, dark center = hollow.
+R7.4.7) Scale comes from the top-stud diameter (4.8 mm); camera elevation from the top-stud ellipse ratio and azimuth from the stud-row slope.
+R7.4.8) Side-stud height is corrected for the stud tip sticking out towards the camera, then snapped to the 0.4 mm LDraw grid.
+R7.4.9) The edge image and an annotated detection image are stored in the DB and shown in the part card with the detected values.
+R7.4.10) Verified on 30414 against its LDraw model: bounding box 31.8 x 9.5 x 11.3 mm vs 32.0 x 9.6 x 11.2 mm, side-stud center 5.6 mm in both.
+R7.5) Further parametric part families (slopes, curved slopes, modified plates, Technic) are added one family at a time and checked against the LDraw model (bounding box, volume). [planned]
+
+### R8 Activity logging and log files [done]
+R8.1) A floating panel in the bottom-right corner shows what is going on while items load.
+R8.2) Every API call is listed with method, path, HTTP status and duration; running calls show a live timer.
+R8.3) Backend progress steps are listed in the same log in time order (e.g. "Launched chrome", "Closed popup: 'Reject All'", "Read 37 part cards", "Saved LDraw STL for 3460 to DB")
+R8.3.1) The backend keeps the last 500 steps in memory and serves them from GET /api/activity?after=<id>.
+R8.3.2) The frontend polls this endpoint every 500 ms while calls are running.
+R8.4) The panel expands while loading and for 4 seconds afterwards, then shrinks to a badge; hovering the badge expands it again.
+R8.5) The log auto-scrolls to the newest line unless the user is hovering over it; it can be cleared.
+R8.6) Errors, warnings and cancelled calls are shown in distinct colors.
+R8.7) Selecting another part cancels the previous part's pending requests in the UI so stale responses cannot replace the current view.
+R8.8) Log files are written to the logs/ folder at the project root (LEGO_LOG_DIR moves it)
+R8.8.1) backend.log: API, scraper, DB, reconstruction and every activity step (level INFO; LEGO_LOG_LEVEL=DEBUG for more).
+R8.8.2) access.log: one line per API call with method, path, status and duration; the activity polling is left out.
+R8.8.3) frontend.log: errors, failed API calls, STL failures and uncaught exceptions reported by the browser.
+R8.8.4) errors.log: warnings and errors from all of the above, including stack traces of unexpected errors.
+R8.9) The frontend sends its log entries to POST /api/client-log in batches (at most 50 entries per call, 2000 characters per message; the browser keeps at most 200 unsent entries).
+R8.10) No log file grows over 1 GB: every file rotates at LEGO_LOG_MAX_MB (default 50 MB, hard cap 1000 MB) and keeps LEGO_LOG_BACKUPS old copies (default 5).
+R8.11) Tests write their logs to a temporary folder, not to logs/.
+
+### R9 Data download scope [done]
+R9.1) The bag's LEGO IDs can be downloaded (R4.5).
+R9.2) The STL of the displayed part (LDraw or parametric) can be downloaded with a descriptive file name (e.g. 3460_ldraw.stl).
+
+### R10 Database storage [done]
+R10.1) After a LEGO item's STL and info are generated or fetched, they are saved to a SQLite database (backend/data/lego.db).
+R10.2) Stored data
+R10.2.1) lego.com part info (name, category, subcategory, element ID, URL).
+R10.2.2) Product images.
+R10.2.3) LDraw STL per part.
+R10.2.4) Parametric STL per part and per set of print settings (a different clearance gives a separate record).
+R10.2.5) Parts known to be missing from the LDraw library.
+R10.3) The database is used as the lookup when the info is needed; the websites are only scraped when a record is missing.
+R10.4) A "Refresh from websites" checkbox makes lookups bypass the database, re-scrape the sites and update the stored record.
+R10.5) The UI shows where each record came from
+R10.5.1) "from DB · saved <date time>" when loaded from the database.
+R10.5.2) "live … · saved to DB" when freshly fetched or generated.
+R10.5.3) Shown for both the part info and the STL, in the part card and in the viewer badge.
+R10.6) LEGO_DB_PATH moves the database file; the database and browser profiles are excluded from git.
+
+### R11 Development environment and launch [done]
+R11.1) Backend: Python 3.12 virtual environment in backend/.venv, dependencies in backend/requirements.txt, FastAPI on port 8000.
+R11.2) Frontend: Angular app in frontend/, served on port 4200 (http://localhost:4200); Angular CLI analytics prompt disabled so the dev server starts unattended.
+R11.3) .vscode/launch.json starts the parts individually and together
+R11.3.1) "Backend (FastAPI)" and "Frontend (Angular)" individually.
+R11.3.2) Compound "Full app (backend + frontend)", and "Full app + browser" which also opens Chrome.
+R11.4) .vscode/settings.json points the Python interpreter at the project venv and sets a water-blue workbench color theme.
+R11.5) Backend tests (pytest) cover brick geometry, part-name mapping, the database lookup and refresh behavior, the image-based reconstruction, log files and rotation limits, the time limits and the per-site browser locks.
+R11.5.1) The backend dev server reloads only on changes in backend/app (--reload-dir app), so test and data files cannot restart it.
+R11.6) README.md describes setup, run, tests and local data.
