@@ -6,25 +6,34 @@
 
 Functions here only fetch data; persistence lives in store.py.
 
+Browser sessions: each site has ONE long-lived browser window (SiteSession) that is reused
+for every lookup, keeping its cookies/consent. It is only (re)opened when it does not exist
+yet or was closed (e.g. by the user). Playwright's sync API is bound to the thread that
+started it, so each session owns a worker thread and runs lookups from a queue; lookups on
+different sites run in parallel.
+
 Time limit: every public function runs under one Deadline of WEB_TIMEOUT_S seconds
-(default 15 s; with ~3 s to close the browser this stays below the UI's 20 s request limit). It covers waiting for the
-site's browser, page loads, waits and downloads; when it runs out, ScrapeTimeout is raised.
-Each site has its own browser lock, so lookups on different sites run in parallel.
+(default 15 s, below the UI's 20 s request limit). It covers waiting in the site's queue,
+opening the window, page loads, waits and downloads; when it runs out, ScrapeTimeout is raised.
 Every step goes to the activity log (UI panel + backend.log).
 """
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
+import queue
 import re
 import tempfile
 import threading
 import time
 import urllib.request
-from contextlib import contextmanager
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable, TypeVar
 
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
@@ -36,7 +45,6 @@ logger = logging.getLogger("lego.scraper")
 
 BASE = "https://www.brickbaginventory.com"
 LDRAW_SITE = "https://crispstrobe.github.io/ldraw-stl/"
-# 15 s for the site work + ~3 s to close the browser keeps every API call under the UI's 20 s limit
 WEB_TIMEOUT_S = float(os.environ.get("LEGO_WEB_TIMEOUT_S", "15"))
 _cache: dict[str, tuple[float, object]] = {}  # short-lived cache for set/bag lists
 CACHE_TTL = 3600
@@ -45,8 +53,9 @@ HEADLESS = os.environ.get("LEGO_SCRAPER_HEADLESS", "0") == "1"
 LDRAW_HEADLESS = os.environ.get("LEGO_LDRAW_HEADLESS", "1") == "1"
 _SLOW_MO = 0 if HEADLESS else 50
 _PROFILE_DIR = Path(__file__).resolve().parent.parent / ".cache"  # browser profiles only
-# one browser per site at a time (a persistent profile cannot be opened twice)
-_locks = {"brickbaginventory": threading.Lock(), "lego": threading.Lock(), "ldraw": threading.Lock()}
+_BROWSER_CHANNELS = ("chrome", "msedge")
+
+T = TypeVar("T")
 
 
 class ScrapeError(Exception):
@@ -83,26 +92,6 @@ class Deadline:
 
     def expired(self, step: str = "") -> ScrapeTimeout:
         return ScrapeTimeout(f"{self.what}: no result within {self.seconds:.0f} s" + (f" (at: {step})" if step else ""))
-
-
-@contextmanager
-def _site(name: str, dl: Deadline):
-    """Wait (within the deadline) for the site's browser, translate Playwright timeouts."""
-    lock = _locks[name]
-    t0 = time.monotonic()
-    if not lock.acquire(timeout=max(0.0, dl.left())):
-        logger.warning("%s browser busy for %.1f s; giving up", name, time.monotonic() - t0)
-        raise ScrapeTimeout(f"{dl.what}: the {name} browser is busy with another lookup; try again")
-    waited = time.monotonic() - t0
-    if waited > 1:
-        log(f"Waited {waited:.1f} s for the {name} browser")
-    try:
-        yield
-    except PlaywrightTimeout as e:
-        logger.warning("%s timed out after %.1f s: %s", dl.what, dl.elapsed(), str(e).splitlines()[0])
-        raise dl.expired(str(e).splitlines()[0][:120]) from e
-    finally:
-        lock.release()
 
 
 # ---- Popup handling (cookie banners, age gate, newsletter/sale modals) ----
@@ -151,18 +140,8 @@ def close_popups(page: Page, rounds: int = 3) -> int:
     return clicks
 
 
-def _guard(page: Page, dl: Deadline, bg: BackgroundWindows | None = None) -> Page:
-    """Apply the deadline to every Playwright wait and auto-close popups that block clicks.
-
-    With `bg`, the visible browser window is moved behind the user's windows (no focus steal).
-    """
-    if bg is not None:
-        n = bg.push()
-        if n:
-            logger.info("Moved %d browser window(s) to the background", n)
-        page._lego_bg = bg  # type: ignore[attr-defined]  # re-applied after page loads
-    page.set_default_timeout(dl.ms())
-    page.set_default_navigation_timeout(dl.ms())
+def _install_popup_handlers(page: Page) -> None:
+    """Once per page: auto-close popups that appear later and would block clicks."""
 
     def handler(loc):
         log("Closed a popup that blocked a click")
@@ -173,7 +152,6 @@ def _guard(page: Page, dl: Deadline, bg: BackgroundWindows | None = None) -> Pag
             page.add_locator_handler(loc.first, handler, no_wait_after=True)
         except Exception as e:
             logger.debug("locator handler not installed: %s", e)
-    return page
 
 
 def _goto(page: Page, url: str, dl: Deadline, wait_until: str = "networkidle") -> None:
@@ -181,60 +159,204 @@ def _goto(page: Page, url: str, dl: Deadline, wait_until: str = "networkidle") -
     t0 = time.monotonic()
     page.goto(url, wait_until=wait_until, timeout=dl.ms())
     logger.info("Loaded %s in %.1f s", url, time.monotonic() - t0)
-    bg = getattr(page, "_lego_bg", None)
-    if bg is not None:
-        bg.push(settle_s=0)
     page.wait_for_timeout(min(800, dl.ms()))  # banners usually slide in shortly after load
     close_popups(page)
 
 
-def _launch(pw, dl: Deadline) -> Browser:
-    last: Exception | None = None
-    for channel in ("chrome", "msedge"):
+# ---- long-lived browser sessions ----
+
+# A launcher opens the browser for a session: returns (context, browser or None for persistent contexts).
+Launcher = Callable[[object, Deadline], tuple[BrowserContext, Browser | None]]
+
+
+class SiteSession:
+    """One reusable browser window for a site, owned by its own worker thread.
+
+    - run(job, dl): queue a job; it gets (session, deadline) and calls session.page(dl).
+    - page(dl): the session's tab; (re)opens the browser only when it is missing or was closed.
+    """
+
+    def __init__(self, name: str, launcher: Launcher, visible: bool):
+        self.name = name
+        self._launcher = launcher
+        self._visible = visible
+        self._jobs: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._start_lock = threading.Lock()
+        self._pw = None
+        self._ctx: BrowserContext | None = None
+        self._browser: Browser | None = None
+        self._page: Page | None = None
+        self.opened = 0  # how many times a window was opened (for logs/tests)
+
+    # -- called from request threads --
+
+    def run(self, job: Callable[["SiteSession", Deadline], T], dl: Deadline) -> T:
+        self._ensure_thread()
+        fut: Future = Future()
+        queued = time.monotonic()
+        self._jobs.put((job, dl, fut, queued))
         try:
-            b = pw.chromium.launch(channel=channel, headless=HEADLESS, slow_mo=_SLOW_MO, timeout=dl.ms())
-            log(f"Launched {channel} ({'hidden' if HEADLESS else 'visible window'})")
-            return b
-        except ScrapeTimeout:
-            raise
-        except Exception as e:  # channel not installed
-            logger.info("Could not launch %s: %s", channel, e)
-            last = e
-    raise ScrapeError(f"No Chrome/Edge available for Playwright: {last}")
+            return fut.result(timeout=max(0.0, dl.left()))
+        except FutureTimeout:
+            if fut.cancel():  # still waiting in the queue
+                logger.warning("%s session busy for %.1f s; giving up", self.name, time.monotonic() - queued)
+                raise ScrapeTimeout(f"{dl.what}: the {self.name} browser is busy with another lookup; try again")
+            raise dl.expired("still running")
+
+    def close(self, timeout: float = 5) -> None:
+        if self._thread and self._thread.is_alive():
+            self._jobs.put(None)
+            self._thread.join(timeout)
+
+    # -- worker thread --
+
+    def _ensure_thread(self) -> None:
+        with self._start_lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._loop, name=f"browser-{self.name}", daemon=True)
+                self._thread.start()
+
+    def _loop(self) -> None:
+        try:
+            while True:
+                item = self._jobs.get()
+                if item is None:
+                    break
+                job, dl, fut, queued = item
+                if not fut.set_running_or_notify_cancel():
+                    continue  # the caller already gave up
+                waited = time.monotonic() - queued
+                if waited > 1:
+                    log(f"Waited {waited:.1f} s for the {self.name} browser")
+                try:
+                    fut.set_result(job(self, dl))
+                except PlaywrightTimeout as e:
+                    first = str(e).splitlines()[0][:120]
+                    logger.warning("%s timed out after %.1f s: %s", dl.what, dl.elapsed(), first)
+                    fut.set_exception(dl.expired(first))
+                except BaseException as e:  # noqa: BLE001 - handed to the waiting request
+                    fut.set_exception(e)
+        finally:
+            self._shutdown()
+
+    def page(self, dl: Deadline) -> Page:
+        """The session's tab, ready for this job (deadline applied to all its waits)."""
+        if not self._alive():
+            self._open(dl)
+        page = self._page
+        assert page is not None
+        page.set_default_timeout(dl.ms())
+        page.set_default_navigation_timeout(dl.ms())
+        return page
+
+    def _alive(self) -> bool:
+        if self._page is None:
+            return False
+        try:
+            self._page.evaluate("1")  # round trip: fails at once if the window/browser was closed
+            return True
+        except Exception as e:
+            logger.info("%s browser window is gone (%s)", self.name, str(e).splitlines()[0][:80])
+        # the tab may be closed while the browser still runs: try a new tab first
+        try:
+            if self._ctx is not None:
+                self._page = self._ctx.new_page()
+                _install_popup_handlers(self._page)
+                log(f"Opened a new tab in the {self.name} browser")
+                return True
+        except Exception:
+            pass
+        self._page = None
+        return False
+
+    def _open(self, dl: Deadline) -> None:
+        if self._pw is None:
+            self._pw = sync_playwright().start()
+        self._dispose()
+        reopen = self.opened > 0
+        bg = BackgroundWindows() if self._visible else None
+        self._ctx, self._browser = self._launcher(self._pw, dl)
+        self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
+        _install_popup_handlers(self._page)
+        self.opened += 1
+        if bg is not None:
+            n = bg.push()
+            if n:
+                logger.info("Moved %d %s browser window(s) to the background", n, self.name)
+        log(f"{'Reopened' if reopen else 'Opened'} the {self.name} browser "
+            f"({'visible, in the background' if self._visible else 'hidden'}); it stays open for the next lookups")
+
+    def _dispose(self) -> None:
+        for closer in (self._ctx, self._browser):
+            try:
+                if closer is not None:
+                    closer.close()
+            except Exception:
+                pass
+        self._ctx = self._browser = self._page = None
+
+    def _shutdown(self) -> None:
+        self._dispose()
+        try:
+            if self._pw is not None:
+                self._pw.stop()
+        except Exception:
+            pass
+        self._pw = None
 
 
-def _launch_ldraw(pw, dl: Deadline) -> Browser:
-    """Hidden browser with software WebGL for the ldraw-stl app (it renders the part in 3D)."""
+def _persistent_launcher(profile: str, headless: bool, **kw) -> Launcher:
+    def launch(pw, dl: Deadline):
+        last: Exception | None = None
+        for channel in _BROWSER_CHANNELS:
+            try:
+                ctx = pw.chromium.launch_persistent_context(
+                    str(_PROFILE_DIR / profile), channel=channel, headless=headless, timeout=dl.ms(), **kw)
+                logger.info("Launched %s with profile %s", channel, profile)
+                return ctx, None
+            except Exception as e:
+                logger.info("Could not launch %s with %s: %s", channel, profile, e)
+                last = e
+        raise ScrapeError(f"No Chrome/Edge available for Playwright: {last}")
+    return launch
+
+
+def _ldraw_launcher(pw, dl: Deadline):
+    """No persistent profile: its offline cache of the ldraw-stl web app went stale ("Failed to fetch").
+    Software WebGL because the app renders the part in 3D."""
     last: Exception | None = None
-    for channel in ("chrome", "msedge"):
+    for channel in _BROWSER_CHANNELS:
         try:
             b = pw.chromium.launch(channel=channel, headless=LDRAW_HEADLESS, timeout=dl.ms(),
                                    args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
-            log(f"Launched {channel} for the LDraw site ({'hidden' if LDRAW_HEADLESS else 'visible window'})")
-            return b
-        except ScrapeTimeout:
-            raise
+            logger.info("Launched %s for the LDraw site", channel)
+            return b.new_context(accept_downloads=True), b
         except Exception as e:
             logger.info("Could not launch %s: %s", channel, e)
             last = e
     raise ScrapeError(f"No Chrome/Edge available for Playwright: {last}")
 
 
-def _persistent(pw, profile: str, headless: bool, dl: Deadline, **kw) -> BrowserContext:
-    last: Exception | None = None
-    for channel in ("chrome", "msedge"):
-        try:
-            ctx = pw.chromium.launch_persistent_context(
-                str(_PROFILE_DIR / profile), channel=channel, headless=headless, timeout=dl.ms(), **kw
-            )
-            log(f"Launched {channel} with the {profile} session ({'hidden' if headless else 'visible window'})")
-            return ctx
-        except ScrapeTimeout:
-            raise
-        except Exception as e:
-            logger.info("Could not launch %s with %s: %s", channel, profile, e)
-            last = e
-    raise ScrapeError(f"No Chrome/Edge available for Playwright: {last}")
+_SESSIONS: dict[str, SiteSession] = {
+    "brickbaginventory": SiteSession(
+        "brickbaginventory",
+        _persistent_launcher("bbi-profile", HEADLESS, slow_mo=_SLOW_MO, viewport={"width": 1400, "height": 1000}),
+        visible=not HEADLESS),
+    "lego": SiteSession(
+        "lego",
+        _persistent_launcher("lego-profile", HEADLESS, slow_mo=_SLOW_MO, viewport={"width": 1400, "height": 1000}),
+        visible=not HEADLESS),
+    "ldraw": SiteSession("ldraw", _ldraw_launcher, visible=not LDRAW_HEADLESS),
+}
+
+
+def close_sessions() -> None:
+    for s in _SESSIONS.values():
+        s.close()
+
+
+atexit.register(close_sessions)
 
 
 # ---- brickbaginventory.com ----
@@ -259,7 +381,9 @@ def _find_set(page: Page, number: str, dl: Deadline) -> str:
     """Type the set number into the home page search and return the set URL."""
     _goto(page, BASE, dl)
     log(f"Typing set number {number} into the search box")
-    page.locator("#search").press_sequentially(number, delay=60)
+    box = page.locator("#search")
+    box.fill("")  # the reused tab may still hold an earlier search
+    box.press_sequentially(number, delay=60)
     link = page.locator(f'a[href*="/sets/{number}-"]')
     try:
         link.first.wait_for(timeout=dl.ms())
@@ -296,19 +420,17 @@ def get_set(number: str, dl: Deadline | None = None) -> LegoSetInfo:
         return hit[1]  # type: ignore[return-value]
     dl = dl or Deadline(f"Set {number} lookup")
     log(f"Looking up set {number} on brickbaginventory.com")
-    with _site("brickbaginventory", dl), sync_playwright() as pw:
-        bg = None if HEADLESS else BackgroundWindows()
-        browser = _launch(pw, dl)
-        try:
-            page = _guard(browser.new_page(), dl, bg)
-            url = _find_set(page, number, dl)
-            _goto(page, url, dl)
-            title = page.title().split("—")[0].replace("Bag Inventory", "").strip()
-            title = title.removeprefix(number).strip()
-            log("Reading the bag list")
-            info = LegoSetInfo(number=number, url=url, name=title, bags=_bags(page))
-        finally:
-            browser.close()
+
+    def job(s: SiteSession, dl: Deadline) -> LegoSetInfo:
+        page = s.page(dl)
+        url = _find_set(page, number, dl)
+        _goto(page, url, dl)
+        title = page.title().split("—")[0].replace("Bag Inventory", "").strip()
+        title = title.removeprefix(number).strip()
+        log("Reading the bag list")
+        return LegoSetInfo(number=number, url=url, name=title, bags=_bags(page))
+
+    info = _SESSIONS["brickbaginventory"].run(job, dl)
     if not info.bags:
         raise ScrapeError(f"No bags found for set {number}")
     log(f"Set {number} {info.name}: {len(info.bags)} bags ({dl.elapsed():.1f} s)", "ok")
@@ -328,31 +450,30 @@ def get_bag_parts(number: str, bag_label: str) -> list[dict]:
     if not bag:
         raise ScrapeError(f"Bag {bag_label} not found in set {number}")
     log(f"Loading bag {bag_label} of set {number}")
-    with _site("brickbaginventory", dl), sync_playwright() as pw:
-        bg = None if HEADLESS else BackgroundWindows()
-        browser = _launch(pw, dl)
-        try:
-            page = _guard(browser.new_page(), dl, bg)
-            _goto(page, info.url, dl)
-            log(f"Selecting Bag {bag_label}")
-            page.locator(f"[wire\\:click=\"setActiveBag('{bag.id}')\"]").first.click(timeout=dl.ms())
-            log("Waiting for the bag's part list")
-            page.wait_for_function(
-                "(id) => document.querySelector(`[wire\\\\:key^=\"check-${id}-\"]`) !== null", arg=bag.id,
-                timeout=dl.ms(),
-            )
-            page.wait_for_timeout(min(500, dl.ms()))
-            cards = page.evaluate(
-                """(id) => [...document.querySelectorAll(`[wire\\\\:key^="check-${id}-"]`)].map(c => ({
-                    key: c.getAttribute('wire:key'),
-                    alt: c.querySelector('img')?.alt ?? '',
-                    text: c.innerText
-                }))""",
-                bag.id,
-            )
-            log(f"Read {len(cards)} part cards")
-        finally:
-            browser.close()
+
+    def job(s: SiteSession, dl: Deadline) -> list[dict]:
+        page = s.page(dl)
+        _goto(page, info.url, dl)
+        log(f"Selecting Bag {bag_label}")
+        page.locator(f"[wire\\:click=\"setActiveBag('{bag.id}')\"]").first.click(timeout=dl.ms())
+        log("Waiting for the bag's part list")
+        page.wait_for_function(
+            "(id) => document.querySelector(`[wire\\\\:key^=\"check-${id}-\"]`) !== null", arg=bag.id,
+            timeout=dl.ms(),
+        )
+        page.wait_for_timeout(min(500, dl.ms()))
+        cards = page.evaluate(
+            """(id) => [...document.querySelectorAll(`[wire\\\\:key^="check-${id}-"]`)].map(c => ({
+                key: c.getAttribute('wire:key'),
+                alt: c.querySelector('img')?.alt ?? '',
+                text: c.innerText
+            }))""",
+            bag.id,
+        )
+        log(f"Read {len(cards)} part cards")
+        return cards
+
+    cards = _SESSIONS["brickbaginventory"].run(job, dl)
     parts = []
     for c in cards:
         m = re.search(r"-P-([^-]+)-(\d+)$", c["key"])
@@ -403,26 +524,24 @@ def lookup_lego_part(design_id: str) -> tuple[dict, list[tuple[str, bytes]]]:
     dl = Deadline(f"lego.com lookup of {design_id}")
     log(f"Looking up part {design_id} on lego.com Pick a Brick")
     url = f"https://www.lego.com/en-us/pick-and-build/pick-a-brick?query={design_id}"
-    with _site("lego", dl), sync_playwright() as pw:
-        bg = None if HEADLESS else BackgroundWindows()
-        ctx = _persistent(pw, "lego-profile", HEADLESS, dl, slow_mo=_SLOW_MO, viewport={"width": 1400, "height": 1000})
-        try:
-            page = _guard(ctx.pages[0] if ctx.pages else ctx.new_page(), dl, bg)
-            log(f"Opening {url}")
-            with page.expect_response(lambda r: "PickABrickQuery" in r.url, timeout=dl.ms()) as resp:
-                page.goto(url, wait_until="domcontentloaded", timeout=dl.ms())
-            data = resp.value.json()
-            log("Received Pick a Brick search results")
-            page.wait_for_timeout(min(800, dl.ms()))
-            close_popups(page)
-            results = [r for r in data["data"]["searchElements"]["results"] if r.get("designId") == design_id]
-            if not results:
-                raise ScrapeError(f"Part {design_id} not found on lego.com Pick a Brick")
-            r = results[0]
-            log(f"Matched {r['name']} (element {r['id']})", "ok")
-            images = _download_images(page, r["id"], dl)
-        finally:
-            ctx.close()
+
+    def job(s: SiteSession, dl: Deadline):
+        page = s.page(dl)
+        log(f"Opening {url}")
+        with page.expect_response(lambda r: "PickABrickQuery" in r.url, timeout=dl.ms()) as resp:
+            page.goto(url, wait_until="domcontentloaded", timeout=dl.ms())
+        data = resp.value.json()
+        log("Received Pick a Brick search results")
+        page.wait_for_timeout(min(800, dl.ms()))
+        close_popups(page)
+        results = [r for r in data["data"]["searchElements"]["results"] if r.get("designId") == design_id]
+        if not results:
+            raise ScrapeError(f"Part {design_id} not found on lego.com Pick a Brick")
+        r = results[0]
+        log(f"Matched {r['name']} (element {r['id']})", "ok")
+        return r, _download_images(page, r["id"], dl)
+
+    r, images = _SESSIONS["lego"].run(job, dl)
     f = r.get("facets") or {}
     info = {
         "design_id": design_id,
@@ -464,9 +583,8 @@ def ldraw_has_part(part_id: str, dl: Deadline | None = None) -> bool:
 def get_ldraw_stl(part_id: str) -> bytes:
     """Official LDraw model of a part as STL, by driving the ldraw-stl web app.
 
-    The persistent browser profile keeps the app's downloaded LDraw library.
     Raises NotInLdraw only when the library index does not list the part; a slow
-    page raises ScrapeTimeout (temporary, not stored as missing).
+    page raises ScrapeTimeout and a site error ScrapeError (both temporary, not stored).
     """
     if not re.fullmatch(r"[\w-]{2,20}", part_id):
         raise ScrapeError("Invalid part id")
@@ -474,45 +592,44 @@ def get_ldraw_stl(part_id: str) -> bytes:
     if not ldraw_has_part(part_id, dl):
         raise NotInLdraw(f"Part {part_id} is not in the LDraw library")
     log(f"Fetching LDraw model for part {part_id}")
-    # A fresh browser per export (3-4 s): the persistent profile's offline cache of the
-    # web app went stale and made every part fail with "Failed to fetch".
-    with _site("ldraw", dl), sync_playwright() as pw:
-        bg = None if LDRAW_HEADLESS else BackgroundWindows()
-        browser = _launch_ldraw(pw, dl)
+
+    def job(s: SiteSession, dl: Deadline) -> bytes:
+        page = s.page(dl)
+        # The app reads the part from the URL hash on load: leave the previous part first so
+        # every export is a full page load (the browser's HTTP cache keeps it fast).
+        if page.url != "about:blank":
+            page.goto("about:blank", timeout=dl.ms())
+        _goto(page, f"{LDRAW_SITE}#part={part_id}", dl, wait_until="domcontentloaded")
+        # Wait on the model title element itself ("3062: ..."), or stop at once when the app
+        # reports an error in #status (e.g. "Failed to fetch"). Searching the whole page for the
+        # text could match a hidden element and wait until the timeout.
+        page.wait_for_function(
+            """(id) => {
+                const t = (document.querySelector('#model-title')?.textContent || '').trim().toLowerCase();
+                const s = (document.querySelector('#status')?.textContent || '').toLowerCase();
+                return t.startsWith(id.toLowerCase() + ':') || /failed|error|not found/.test(s);
+            }""",
+            arg=part_id, timeout=dl.ms(),
+        )
+        status = (page.locator("#status").inner_text() or "").strip()
+        title = (page.locator("#model-title").inner_text() or "").strip()
+        if not title.lower().startswith(part_id.lower() + ":"):
+            logger.warning("LDraw app error for %s: status=%r title=%r", part_id, status, title)
+            raise ScrapeError(f"LDraw site could not load part {part_id}: {status or 'unknown error'}")
+        if title.rstrip().endswith(":"):
+            log(f"LDraw title for {part_id} has no description (alias or moved part?)", "warn")
+        log(f"LDraw shows '{title}' ({status}), exporting STL")
+        page.wait_for_timeout(min(1000, dl.ms()))
+        with page.expect_download(timeout=dl.ms()) as download:
+            page.get_by_role("button", name="STL only").click(timeout=dl.ms())
+        fd, tmp = tempfile.mkstemp(suffix=".stl")
+        os.close(fd)
         try:
-            ctx = browser.new_context(accept_downloads=True)
-            page = _guard(ctx.new_page(), dl, bg)
-            _goto(page, f"{LDRAW_SITE}#part={part_id}", dl, wait_until="domcontentloaded")
-            # Wait on the model title element itself ("3062: ..."), or stop at once when the
-            # app reports an error in #status (e.g. "Failed to fetch"). Searching the whole
-            # page for the text could match a hidden element and wait until the timeout.
-            page.wait_for_function(
-                """(id) => {
-                    const t = (document.querySelector('#model-title')?.textContent || '').trim().toLowerCase();
-                    const s = (document.querySelector('#status')?.textContent || '').toLowerCase();
-                    return t.startsWith(id.toLowerCase() + ':') || /failed|error|not found/.test(s);
-                }""",
-                arg=part_id, timeout=dl.ms(),
-            )
-            status = (page.locator("#status").inner_text() or "").strip()
-            title = (page.locator("#model-title").inner_text() or "").strip()
-            if not title.lower().startswith(part_id.lower() + ":"):
-                logger.warning("LDraw app error for %s: status=%r title=%r", part_id, status, title)
-                raise ScrapeError(f"LDraw site could not load part {part_id}: {status or 'unknown error'}")
-            if title.rstrip().endswith(":"):
-                log(f"LDraw title for {part_id} has no description (alias or moved part?)", "warn")
-            log(f"LDraw shows '{title}' ({status}), exporting STL")
-            page.wait_for_timeout(min(1000, dl.ms()))
-            with page.expect_download(timeout=dl.ms()) as download:
-                page.get_by_role("button", name="STL only").click(timeout=dl.ms())
-            fd, tmp = tempfile.mkstemp(suffix=".stl")
-            os.close(fd)
-            try:
-                download.value.save_as(tmp)
-                data = Path(tmp).read_bytes()
-            finally:
-                os.remove(tmp)
+            download.value.save_as(tmp)
+            return Path(tmp).read_bytes()
         finally:
-            browser.close()
+            os.remove(tmp)
+
+    data = _SESSIONS["ldraw"].run(job, dl)
     log(f"LDraw STL for {part_id} downloaded ({len(data) // 1024} KB, {dl.elapsed():.1f} s)", "ok")
     return data

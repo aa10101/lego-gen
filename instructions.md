@@ -83,7 +83,7 @@ R4.7.2) "Add all supported to set" for every bag part that has a parametric defi
 ### R5 Browser automation [done]
 R5.1) Websites are accessed with Playwright driving the installed Chrome (or Edge as fallback); no separate browser download.
 R5.2) The scraping browser opens as a visible window by default so the user can watch it; LEGO_SCRAPER_HEADLESS=1 hides it.
-R5.2.1) The visible browser never becomes the active window: it runs in the background, visible but possibly covered by other windows.
+R5.2.1) The visible browser never becomes the active window: it runs in the background, visible but possibly covered by other windows. This is done when a window is opened or reopened; reused windows stay where they are.
 R5.2.2) On Windows, the new Chrome/Edge windows are moved to the bottom of the window stack without activating them, and the window the user was working in gets the focus back (windows are matched by class and by chrome.exe/msedge.exe process, because Electron apps such as VS Code and Kiro use the same window class).
 R5.2.3) Verified with a lego.com lookup: without this, Chrome took the focus in 20 of 28 samples; with it, the user's window stayed active in 34 of 34.
 R5.3) Popups are closed automatically
@@ -92,15 +92,19 @@ R5.3.2) Playwright locator handlers close popups that appear later and would blo
 R5.3.3) Cookie banners are answered with the most restrictive option ("Reject All" / necessary only) when offered.
 R5.3.4) Verified popups: lego.com "Privacy preferences" dialog, brickbaginventory.com "Help us keep building inventories" modal.
 R5.4) lego.com is accessed through a persistent browser session (profile in backend/.cache) so cookies and consent are kept; images are downloaded inside that session.
-R5.5) Each site has its own browser lock (brickbaginventory.com, lego.com, LDraw), so lookups on different sites run in parallel; only one browser per site runs at a time.
-R5.5.1) Waiting for a site's browser counts against the time limit (R5.7); a busy browser gives a "busy, try again" error instead of an open-ended wait.
+R5.5) Each site (brickbaginventory.com, lego.com, LDraw) has one long-lived browser window that is reused for every lookup; it is not closed and reopened per lookup
+R5.5.1) The window keeps its session (cookies, consent answers) between lookups; brickbaginventory.com and lego.com use persistent profiles in backend/.cache.
+R5.5.2) Before each lookup the session checks that its window is still open; only if it was closed (e.g. by the user) is it reopened ("Reopened the ... browser" in the activity log). A closed tab in a running browser is replaced by a new tab.
+R5.5.3) Each site's browser is owned by its own worker thread (Playwright's sync API is bound to one thread) and runs lookups one at a time from a queue; different sites run in parallel.
+R5.5.4) Waiting in a site's queue counts against the time limit (R5.7); a busy browser gives a "busy, try again" error instead of an open-ended wait.
+R5.5.5) The browsers are closed when the backend stops.
 R5.6) The Playwright MCP server is configured in .kiro/settings/mcp.json for exploring sites during development.
 R5.7) Time limits: no web request may wait more than 20 s
 R5.7.1) The UI ends every API call after 20 s and shows "No response within 20 s".
 R5.7.2) Each backend call to an external site runs under one time budget (LEGO_WEB_TIMEOUT_S, default 15 s) that covers waiting for the browser, page loads, waits and downloads; with about 3 s to close the browser the API answer stays under 20 s.
 R5.7.3) When the budget runs out the API answers HTTP 504 with the step that timed out; the result is not stored in the DB.
 R5.8) Errors reported by a site (e.g. the LDraw app's "Failed to fetch" status) end the wait at once with that message instead of waiting for the time limit.
-R5.9) The LDraw site is driven with a fresh browser for each export (3-4 s); a persistent profile kept a stale offline cache of the web app and made every part fail.
+R5.9) The LDraw browser uses no persistent profile (a stored offline cache of the web app went stale and made every part fail with "Failed to fetch"); each export is a full page load of the part in the reused window.
 
 ### R6 Part identification on lego.com [done]
 R6.1) Each part is looked up by its ID on www.lego.com/pick-and-build/pick-a-brick.

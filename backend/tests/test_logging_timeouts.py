@@ -54,38 +54,67 @@ def test_deadline_expires():
         dl.ms()
 
 
+def _session(name: str) -> scraper.SiteSession:
+    # launcher is never called: the test jobs do not ask for a page
+    return scraper.SiteSession(name, launcher=lambda pw, dl: (_ for _ in ()).throw(AssertionError("no launch")),
+                               visible=False)
+
+
 def test_busy_site_browser_times_out_instead_of_waiting():
-    lock = scraper._locks["ldraw"]
-    lock.acquire()
+    s = _session("test-busy")
+    release = threading.Event()
+    started = threading.Event()
+
+    def slow(sess, dl):
+        started.set()
+        release.wait(2)
+        return "slow done"
+
+    t = threading.Thread(target=lambda: s.run(slow, scraper.Deadline("slow", 5)))
+    t.start()
+    started.wait(2)
     try:
         t0 = time.monotonic()
         with pytest.raises(scraper.ScrapeTimeout, match="busy"):
-            with scraper._site("ldraw", scraper.Deadline("test", seconds=0.2)):
-                pass
+            s.run(lambda sess, dl: "never", scraper.Deadline("queued", seconds=0.2))
         assert time.monotonic() - t0 < 1
-    finally:
-        lock.release()
-
-
-def test_sites_have_separate_browser_locks():
-    """A slow LDraw export must not block a lego.com lookup."""
-    held = threading.Event()
-    release = threading.Event()
-
-    def hold_ldraw():
-        with scraper._site("ldraw", scraper.Deadline("hold", 5)):
-            held.set()
-            release.wait(2)
-
-    t = threading.Thread(target=hold_ldraw)
-    t.start()
-    held.wait(2)
-    try:
-        with scraper._site("lego", scraper.Deadline("lego", 0.5)):
-            pass  # acquired immediately
     finally:
         release.set()
         t.join()
+        s.close()
+
+
+def test_session_reuses_one_worker_thread_and_never_relaunches():
+    """All jobs of a site run on the same thread (the one owning the browser)."""
+    s = _session("test-reuse")
+    try:
+        names = {s.run(lambda sess, dl: threading.current_thread().name, scraper.Deadline("j", 2)) for _ in range(5)}
+        assert names == {"browser-test-reuse"}
+        assert s.opened == 0  # no job asked for a page -> no browser was launched
+    finally:
+        s.close()
+
+
+def test_sites_run_in_parallel():
+    """A slow LDraw export must not block a lego.com lookup."""
+    ldraw, lego = _session("test-ldraw"), _session("test-lego")
+    release = threading.Event()
+    started = threading.Event()
+
+    def hold(sess, dl):
+        started.set()
+        release.wait(2)
+
+    t = threading.Thread(target=lambda: ldraw.run(hold, scraper.Deadline("hold", 5)))
+    t.start()
+    started.wait(2)
+    try:
+        assert lego.run(lambda sess, dl: "ok", scraper.Deadline("lego", 0.5)) == "ok"
+    finally:
+        release.set()
+        t.join()
+        ldraw.close()
+        lego.close()
 
 
 def test_timeout_maps_to_504(client, monkeypatch):
