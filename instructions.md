@@ -55,12 +55,24 @@ R2.7.1) The error model is a grey slab with a red X.
 R2.7.2) A red "No STL" box over the viewer gives the reason (e.g. "Parametric STL failed: wall_thickness too large for this brick size").
 R2.7.3) "Download STL" is disabled while no valid STL is loaded.
 R2.7.4) The failure is written to the frontend log (R8.9).
+R2.8) A "Same scale for all items" checkbox in the viewer fixes the zoom level
+R2.8.1) Unticked (default): each item is zoomed to fill the view, so small and large items look about the same size.
+R2.8.2) Ticked: switching items keeps the camera distance and view angle and only moves to the new item, so the sizes of different items can be compared (still one item per screen). Zooming by hand sets the level used for the next items.
+R2.8.3) Unticking it fits the current item to the view again.
+R2.8.4) The viewer notes the grid scale: one grid square = 8 mm (one stud).
+R2.8.5) Verified: a 1x1 round brick and a 2x12 plate cover 0.3 : 1 of the screen when fitted, and 1 : 11.8 with the same scale.
 
 ### R3 Set management [done]
-R3.1) Configured bricks can be added to a named set ("Add to set"); each item has an editable name.
+R3.1) Every model can be added to a named set; each item has an editable name.
+R3.1.1) Editor: "Add to set" adds the brick configured in the editor (quantity 1).
+R3.1.2) Bag part: one "Add to set" button adds the model shown in the viewer (LDraw, image-based or parametric), with the bag quantity (R4.7).
+R3.1.3) Item names include the part color (e.g. "3460 Plate 1 x 8 (Black)"), because a bag can hold the same part in several colors.
 R3.2) The set name can be set and changed.
 R3.3) The set view lists the items; selecting an item shows its brick in the 3D viewer.
 R3.4) "Edit" loads an item into the G1 editor; "Save back to set" writes the changes back; "Stop editing" leaves edit mode.
+R3.4.1) Items that cannot be edited are read-only: LDraw models are meshes without parameters. They show a lock, their Edit button is disabled, and "Save back to set" never changes them; name and quantity can still be changed.
+R3.4.2) Editable items: editor bricks, parts with a parametric definition from their name, and image-based reconstructions (their detected parameters, including side studs).
+R3.4.3) Read-only items store a reference to the part (part id, color); selecting one shows the LDraw STL from the DB (with the image-based fallback of R7.2 if LDraw has no model).
 R3.5) Items can be removed from the set.
 R3.6) Save set
 R3.6.1) "Save set…" opens a folder and file picker and writes the set as JSON.
@@ -68,6 +80,12 @@ R3.6.2) Browsers without the file picker API fall back to a normal download.
 R3.7) Load set
 R3.7.1) "Load set…" opens a file picker and reads a set JSON file.
 R3.7.2) Invalid files are rejected with an error message.
+R3.7.3) Set files are version 2 (items with kind parametric/stl, origin, quantity, part id and color); version 1 files load as editable bricks with quantity 1.
+R3.8) Quantity
+R3.8.1) Every set item has a quantity (1-999), editable in the set list; it is saved in the set file.
+R3.8.2) Parts from a bag start with the bag quantity, editor bricks with 1.
+R3.8.3) The set shows the number of items and the total number of pieces to print.
+R3.8.4) The quantity will be used when laying out print plates for 3D printing (later requirement).
 
 ### R4 Download of bag inventories from brickbaginventory.com [done]
 R4.1) The set is found like a user would: open www.brickbaginventory.com, type the set number (e.g. 21349) into the search box and open the single matching set.
@@ -77,8 +95,9 @@ R4.4) The parts of the selected bag are listed with LEGO part ID, color, name an
 R4.5) The part IDs of a bag can be downloaded as CSV ("Download IDs (CSV)").
 R4.6) Set and bag lists are cached in memory for one hour.
 R4.7) Parts can be added to the app's set (G3.2.3)
-R4.7.1) "Add parametric part to set" for the selected part.
-R4.7.2) "Add all supported to set" for every bag part that has a parametric definition.
+R4.7.1) "Add to set" in the part card adds the model shown in the viewer, with the bag quantity; the button names what will be added and whether it is read-only. It is disabled while no valid model is shown.
+R4.7.2) "Add all to set" adds every part of the bag: as an editable parametric item when the name gives a definition, otherwise as a read-only reference to the LDraw model.
+R4.7.3) Parts already in the set (same part id and color) are skipped; a message reports how many were added, how many are read-only and how many were skipped.
 
 ### R5 Browser automation [done]
 R5.1) Websites are accessed with Playwright driving the installed Chrome (or Edge as fallback); no separate browser download.

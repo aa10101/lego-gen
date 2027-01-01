@@ -13,15 +13,24 @@
     </div>
     <ul class="items">
       @for (it of items(); track it.id) {
-        <li [class.selected]="it.id === selectedId()" [class.editing]="it.id === editingId()">
-          <button class="link" (click)="select(it)">{{ it.name }}</button>
-          <button (click)="edit(it)">Edit</button>
+        <li [class.selected]="it.id === selectedId()" [class.editing]="it.id === editingId()" [class.readonly]="isReadOnly(it)">
+          <button class="link" (click)="select(it)" [title]="it.origin + (isReadOnly(it) ? ' · read-only mesh' : ' · editable')">
+            @if (isReadOnly(it)) { <span class="lock" aria-label="read-only">🔒</span> }{{ it.name }}
+          </button>
+          <input class="qty" type="number" min="1" max="999" step="1" [ngModel]="it.quantity"
+                 (ngModelChange)="setQuantity(it, $event)" title="Quantity to print" aria-label="Quantity" />
+          <button (click)="edit(it)" [disabled]="isReadOnly(it)"
+                  [title]="isReadOnly(it) ? 'Read-only: LDraw mesh, no parameters to edit' : 'Edit in the editor'">Edit</button>
           <button (click)="remove(it)" title="Remove from set">✕</button>
         </li>
       } @empty {
-        <li class="empty">No items yet. Configure a brick below and add it.</li>
+        <li class="empty">No items yet. Add parts from a bag or a brick from the editor.</li>
       }
     </ul>
+    @if (items().length) {
+      <p class="hint">{{ items().length }} item(s), {{ totalPieces() }} piece(s) to print · 🔒 = read-only</p>
+    }
+    @if (setMessage()) { <p class="hint">{{ setMessage() }}</p> }
   </section>
 
   <section class="set">
@@ -113,11 +122,15 @@
               @for (n of m.notes; track $index) { <div class="note">{{ n }}</div> }
             </div>
           }
-          @if (sp.params) { <button (click)="addPartToSet(sp)">Add parametric part to set</button> }
+          @let add = currentAddable(sp);
+          <button (click)="addShownToSet(sp)" [disabled]="!add"
+                  [title]="add ? 'Adds the ' + add.label + ' shown in the viewer' : 'Load a model first'">
+            Add to set ×{{ sp.quantity }}{{ add ? ' · ' + add.label + (add.readOnly ? ' (read-only)' : '') : '' }}
+          </button>
         </div>
       }
       <div class="actions">
-        <button (click)="addAllSupportedToSet()" [disabled]="!supportedCount">Add all supported to set</button>
+        <button (click)="addAllToSet()" title="Parametric where possible (editable), otherwise the LDraw model (read-only)">Add all to set</button>
         <button (click)="downloadBagIds()">Download IDs (CSV)</button>
       </div>
     }
@@ -169,6 +182,10 @@
 </aside>
 <div class="viewport" #viewport>
   @if (loading()) { <div class="overlay">Loading…</div> }
+  <label class="scale-toggle" title="Keep the zoom level when switching items, so their sizes can be compared">
+    <input type="checkbox" [(ngModel)]="sameScale" (ngModelChange)="onSameScaleChange()" /> Same scale for all items
+    <span class="grid-hint">grid square = 8 mm (1 stud)</span>
+  </label>
   @if (stlError() && !loading()) {
     <div class="stl-error" role="alert">
       <strong>No STL</strong>

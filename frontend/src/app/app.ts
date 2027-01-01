@@ -1,4 +1,4 @@
-﻿import { AfterViewInit, Component, ElementRef, OnDestroy, ViewChild, inject, signal } from '@angular/core';
+import { AfterViewInit, Component, ElementRef, OnDestroy, ViewChild, inject, signal } from '@angular/core';
 import { HttpClient, HttpResponse } from '@angular/common/http';
 import { Subscription } from 'rxjs';
 import { FormsModule } from '@angular/forms';
@@ -12,18 +12,31 @@ import { ClientLogService } from './client-log.service';
 
 type Params = Record<string, number | boolean>;
 
+/**
+ * One entry of a set.
+ * - kind 'parametric': has params, can be edited in the editor (editor bricks, parts with a
+ *   parametric definition from their name, image-based reconstructions).
+ * - kind 'stl': a stored mesh (LDraw model) referenced by part id; read-only.
+ * quantity: how many to print (used later when laying out print plates).
+ */
 interface SetItem {
   id: string;
   name: string;
-  type: 'brick';
-  params: Params;
+  kind: 'parametric' | 'stl';
+  origin: 'editor' | 'name' | 'image' | 'ldraw';
+  quantity: number;
+  params?: Params;
+  partId?: string;
+  color?: string;
 }
 
 interface LegoSet {
-  version: 1;
+  version: 2;
   name: string;
   items: SetItem[];
 }
+
+const MAX_QUANTITY = 999;
 
 interface BagInfo { id: string; label: string; parts: number; }
 interface LegoSetLookup { number: string; name: string; url: string; bags: BagInfo[]; }
@@ -35,6 +48,8 @@ interface StlOrigin { kind: 'LDraw' | 'Parametric' | 'Image-based'; source: 'db'
 interface ImageModel {
   part_id: string;
   detected: Params;
+  /** full BrickParams used for the STL (detected values + defaults); makes the item editable */
+  params: Params;
   features: { top_studs: number; top_studs_hollow: boolean; side_studs: number; side_studs_hollow: boolean };
   measurements: Record<string, unknown>;
   notes: string[];
@@ -248,18 +263,36 @@ export class App implements AfterViewInit, OnDestroy {
     this.clientLog.warn(msg);
   }
 
-  /** Re-aim the camera so the whole object is visible, whatever its size. */
+  /** "Same scale for all items": keep the zoom level (and view angle) when switching items. */
+  sameScale = false;
+
+  /**
+   * Aim the camera at a newly shown object.
+   * - normal: zoom so the whole object fills the view, whatever its size;
+   * - same scale: keep the current camera distance and angle and only move to the new
+   *   object, so items of different sizes appear at their true relative size.
+   */
   private frame(box: THREE.Box3) {
     const center = box.getCenter(new THREE.Vector3());
-    const size = box.getSize(new THREE.Vector3()).length();
-    const dist = Math.max(size, 10) * 1.6;
-    const dir = new THREE.Vector3(0.6, -0.8, 0.55).normalize();
+    let offset: THREE.Vector3;
+    if (this.sameScale) {
+      offset = this.camera.position.clone().sub(this.controls.target);
+    } else {
+      const size = box.getSize(new THREE.Vector3()).length();
+      offset = new THREE.Vector3(0.6, -0.8, 0.55).normalize().multiplyScalar(Math.max(size, 10) * 1.6);
+    }
+    const dist = offset.length();
     this.controls.target.copy(center);
-    this.camera.position.copy(center).addScaledVector(dir, dist);
+    this.camera.position.copy(center).add(offset);
     this.camera.near = dist / 100;
     this.camera.far = dist * 20;
     this.camera.updateProjectionMatrix();
     this.controls.update();
+  }
+
+  /** Unticking "same scale" fits the current item again. */
+  onSameScaleChange() {
+    if (!this.sameScale && this.mesh) this.frame(new THREE.Box3().setFromObject(this.mesh));
   }
 
   // ---- Import from brickbaginventory.com ----
@@ -445,21 +478,83 @@ export class App implements AfterViewInit, OnDestroy {
     this.generate(this.params, p.part_id);
   }
 
-  addPartToSet(p: BagPart) {
-    if (!p.params) return;
-    this.items.update((l) => [
-      ...l,
-      {
-        id: crypto.randomUUID(),
-        name: `${p.part_id} ${p.name}`,
-        type: 'brick',
-        params: { ...this.defaults, ...p.params },
-      },
-    ]);
+  readonly setMessage = signal('');
+
+  /** What "Add to set" would add for the part shown now (null when nothing valid is shown). */
+  currentAddable(p: BagPart): { label: string; readOnly: boolean } | null {
+    const src = this.viewSource();
+    if (src === 'ldraw' && this.stlReady()) return { label: 'LDraw model', readOnly: true };
+    if (src === 'image' && this.imageModel() && this.stlReady()) return { label: 'image-based model', readOnly: false };
+    if (src === 'parametric' && p.params && this.stlReady()) return { label: 'parametric model', readOnly: false };
+    return null;
   }
 
-  addAllSupportedToSet() {
-    this.bagParts().forEach((p) => this.addPartToSet(p));
+  /** Add the model shown in the viewer to the set, with the bag quantity. */
+  addShownToSet(p: BagPart) {
+    const src = this.viewSource();
+    const base = { id: crypto.randomUUID(), name: this.itemNameFor(p), quantity: this.clampQty(p.quantity),
+                   partId: p.part_id, color: p.color };
+    let item: SetItem | null = null;
+    if (src === 'ldraw' && this.stlReady()) {
+      item = { ...base, kind: 'stl', origin: 'ldraw' };
+    } else if (src === 'image' && this.imageModel()) {
+      item = { ...base, kind: 'parametric', origin: 'image', params: { ...this.imageModel()!.params } };
+    } else if (src === 'parametric' && p.params) {
+      item = { ...base, kind: 'parametric', origin: 'name', params: { ...this.params } };
+    }
+    if (!item) return;
+    this.items.update((l) => [...l, item!]);
+    this.setMessage.set(`Added ${item.name} ×${item.quantity}${item.kind === 'stl' ? ' (read-only)' : ''}`);
+  }
+
+  /**
+   * Add every part of the bag: editable parametric items where the name gives a definition,
+   * otherwise a read-only reference to the LDraw model. Parts already in the set are skipped.
+   */
+  addAllToSet() {
+    const have = new Set(this.items().filter((i) => i.partId).map((i) => `${i.partId}|${i.color}`));
+    let added = 0, skipped = 0;
+    const next: SetItem[] = [];
+    for (const p of this.bagParts()) {
+      if (have.has(`${p.part_id}|${p.color}`)) { skipped++; continue; }
+      const base = { id: crypto.randomUUID(), name: this.itemNameFor(p), quantity: this.clampQty(p.quantity),
+                     partId: p.part_id, color: p.color };
+      next.push(p.params
+        ? { ...base, kind: 'parametric', origin: 'name', params: { ...this.defaults, ...p.params } }
+        : { ...base, kind: 'stl', origin: 'ldraw' });
+      added++;
+    }
+    this.items.update((l) => [...l, ...next]);
+    const ro = next.filter((i) => i.kind === 'stl').length;
+    this.setMessage.set(`Added ${added} part(s) (${ro} read-only)` + (skipped ? `, skipped ${skipped} already in the set` : ''));
+  }
+
+  /** "3460 Plate 1 x 8 (Black)": a bag can hold the same part in several colors. */
+  private itemNameFor(p: BagPart) {
+    return `${p.part_id} ${p.name}${p.color ? ` (${p.color})` : ''}`;
+  }
+
+  private clampQty(q: unknown): number {
+    const n = Math.round(Number(q));
+    return Number.isFinite(n) ? Math.min(MAX_QUANTITY, Math.max(1, n)) : 1;
+  }
+
+  setQuantity(item: SetItem, value: unknown) {
+    const quantity = this.clampQty(value);
+    this.items.update((l) => l.map((i) => (i.id === item.id ? { ...i, quantity } : i)));
+  }
+
+  totalPieces() {
+    return this.items().reduce((n, i) => n + i.quantity, 0);
+  }
+
+  isReadOnly(item: SetItem) {
+    return item.kind === 'stl';
+  }
+
+  /** A bag-part shaped object for the STL loaders. */
+  private partOf(item: SetItem): BagPart {
+    return { part_id: item.partId ?? '', color_id: 0, color: item.color ?? '', name: item.name, quantity: item.quantity, params: null };
   }
 
   private importFail(e: any) {
@@ -481,26 +576,36 @@ export class App implements AfterViewInit, OnDestroy {
     return `${p['studs_x']}x${p['studs_y']} ${Number(p['plates_high']) === 1 ? 'plate' : 'brick'}`;
   }
 
+  /** Editor "Add to set": the brick configured in the editor, editable, quantity 1. */
   addToSet() {
     const item: SetItem = {
       id: crypto.randomUUID(),
       name: this.itemName.trim() || this.defaultName(),
-      type: 'brick',
+      kind: 'parametric',
+      origin: 'editor',
+      quantity: 1,
       params: { ...this.params },
     };
     this.items.update((l) => [...l, item]);
     this.selectedId.set(item.id);
+    this.setMessage.set(`Added ${item.name}`);
   }
 
   select(item: SetItem) {
     this.selectedId.set(item.id);
-    this.generate(item.params);
+    if (item.kind === 'stl') {
+      this.showLdraw(this.partOf(item)); // read-only mesh from the DB (falls back to the image model)
+    } else {
+      this.viewSource.set('parametric');
+      this.generate(item.params ?? {}, item.partId ?? null);
+    }
   }
 
   edit(item: SetItem) {
+    if (this.isReadOnly(item)) return; // meshes have no parameters to edit
     this.editingId.set(item.id);
     this.selectedId.set(item.id);
-    this.params = { ...item.params };
+    this.params = { ...this.defaults, ...item.params };
     this.itemName = item.name;
     this.generate();
   }
@@ -509,7 +614,7 @@ export class App implements AfterViewInit, OnDestroy {
     const id = this.editingId();
     if (!id) return;
     const name = this.itemName.trim() || this.defaultName();
-    this.items.update((l) => l.map((i) => (i.id === id ? { ...i, name, params: { ...this.params } } : i)));
+    this.items.update((l) => l.map((i) => (i.id === id && !this.isReadOnly(i) ? { ...i, name, params: { ...this.params } } : i)));
   }
 
   cancelEdit() {
@@ -523,7 +628,7 @@ export class App implements AfterViewInit, OnDestroy {
   }
 
   async saveSet() {
-    const data: LegoSet = { version: 1, name: this.setName(), items: this.items() };
+    const data: LegoSet = { version: 2, name: this.setName(), items: this.items() };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const fileName = `${this.setName().trim().replace(/[\\/:*?"<>|]+/g, '_') || 'set'}.json`;
     const w = window as any;
@@ -571,12 +676,20 @@ export class App implements AfterViewInit, OnDestroy {
     try {
       const d = JSON.parse(text);
       if (!d || !Array.isArray(d.items)) throw new Error('not a set file');
-      const items: SetItem[] = d.items.map((i: any) => ({
-        id: crypto.randomUUID(),
-        name: String(i.name ?? 'item'),
-        type: 'brick',
-        params: { ...(i.params ?? {}) },
-      }));
+      // version 1 files: every item was an editable brick ({type:'brick', params}) without quantity
+      const items: SetItem[] = d.items.map((i: any): SetItem => {
+        const stl = i.kind === 'stl' && typeof i.partId === 'string' && i.partId;
+        return {
+          id: crypto.randomUUID(),
+          name: String(i.name ?? 'item'),
+          kind: stl ? 'stl' : 'parametric',
+          origin: ['editor', 'name', 'image', 'ldraw'].includes(i.origin) ? i.origin : stl ? 'ldraw' : 'editor',
+          quantity: this.clampQty(i.quantity ?? 1),
+          params: stl ? undefined : { ...(i.params ?? {}) },
+          partId: typeof i.partId === 'string' ? i.partId : undefined,
+          color: typeof i.color === 'string' ? i.color : undefined,
+        };
+      });
       this.setName.set(String(d.name ?? 'My set'));
       this.items.set(items);
       this.editingId.set(null);

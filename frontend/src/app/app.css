@@ -51,3 +51,10 @@ button.on { background: #3a7391; color: #fff; }
   display: flex; flex-direction: column; gap: 2px; background: rgba(183, 28, 28, .92); color: #fff;
   padding: 8px 14px; border-radius: 6px; font-size: 13px; box-shadow: 0 2px 10px rgba(0,0,0,.4); }
 .stl-error strong { font-size: 14px; }
+.items li.readonly .link { color: #555; }
+.items .lock { margin-right: 3px; font-size: 11px; }
+.items .qty { width: 46px; padding: 2px 3px; flex: 0 0 auto; }
+.items button:disabled { opacity: .45; cursor: not-allowed; }
+.scale-toggle { position: absolute; left: 12px; bottom: 12px; z-index: 2; display: flex; align-items: center; gap: 6px;
+  background: rgba(0,0,0,.6); color: #fff; padding: 4px 10px; border-radius: 4px; font-size: 12px; margin: 0; cursor: pointer; }
+.scale-toggle .grid-hint { color: #bbb; font-size: 11px; }
