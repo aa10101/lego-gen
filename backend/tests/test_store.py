@@ -90,3 +90,19 @@ def test_ldraw_timeout_is_temporary_not_missing(client, monkeypatch):
     monkeypatch.setattr(scraper, "get_ldraw_stl", slow)
     assert client.get("/api/ldraw/3001.stl").status_code == 503
     assert store.get_stl("3001", "ldraw") is None  # nothing recorded
+
+
+def test_cached_only_never_scrapes(client, monkeypatch):
+    """Thumbnails ask with cached_only=true: served from the DB, otherwise 404 without scraping."""
+    def boom(pid):
+        raise AssertionError("must not scrape")
+
+    monkeypatch.setattr(scraper, "lookup_lego_part", boom)
+    monkeypatch.setattr(scraper, "get_ldraw_stl", boom)
+    assert client.get("/api/lego-parts/3460?cached_only=true").status_code == 404
+    assert client.get("/api/ldraw/3460.stl?cached_only=true").status_code == 404
+    store.put_stl("3460", "ldraw", b"solid x")
+    store.put_info("3460", {"design_id": "3460", "element_id": "1", "name": "PLATE 1X8", "category": None,
+                            "subcategory": None, "url": "u"}, [("1_1.png", b"\x89PNG")])
+    assert client.get("/api/ldraw/3460.stl?cached_only=true").content == b"solid x"
+    assert client.get("/api/lego-parts/3460?cached_only=true").json()["image_url"].endswith("1_1.png")

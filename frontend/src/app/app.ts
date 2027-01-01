@@ -1,4 +1,4 @@
-import { AfterViewInit, Component, ElementRef, OnDestroy, ViewChild, inject, signal } from '@angular/core';
+import { AfterViewInit, Component, ElementRef, OnDestroy, ViewChild, computed, inject, signal } from '@angular/core';
 import { HttpClient, HttpResponse } from '@angular/common/http';
 import { Subscription } from 'rxjs';
 import { FormsModule } from '@angular/forms';
@@ -9,26 +9,10 @@ import { API } from './api';
 import { ActivityPanel } from './activity-panel';
 import { errorDetail } from './activity.interceptor';
 import { ClientLogService } from './client-log.service';
+import { clickSelect, fieldState } from './selection';
+import { Params, SetItem } from './model';
+import { SelectionThumbs } from './selection-thumbs';
 
-type Params = Record<string, number | boolean>;
-
-/**
- * One entry of a set.
- * - kind 'parametric': has params, can be edited in the editor (editor bricks, parts with a
- *   parametric definition from their name, image-based reconstructions).
- * - kind 'stl': a stored mesh (LDraw model) referenced by part id; read-only.
- * quantity: how many to print (used later when laying out print plates).
- */
-interface SetItem {
-  id: string;
-  name: string;
-  kind: 'parametric' | 'stl';
-  origin: 'editor' | 'name' | 'image' | 'ldraw';
-  quantity: number;
-  params?: Params;
-  partId?: string;
-  color?: string;
-}
 
 interface LegoSet {
   version: 2;
@@ -70,7 +54,7 @@ interface Field {
 
 @Component({
   selector: 'app-root',
-  imports: [FormsModule, ActivityPanel],
+  imports: [FormsModule, ActivityPanel, SelectionThumbs],
   styleUrl: './app.css',
   templateUrl: './app.html',
 })
@@ -103,16 +87,32 @@ export class App implements AfterViewInit, OnDestroy {
     { key: 'stud_hole_diameter', label: 'Stud hole diameter (mm, 0 = solid)', step: 0.1, min: 0 },
   ];
 
+  /** Parameters of the parametric preview shown from the Import tab. */
   params: Params = {};
-  itemName = '1';
   readonly setName = signal('My set');
   readonly items = signal<SetItem[]>([]);
-  readonly selectedId = signal<string | null>(null);
-  readonly editingId = signal<string | null>(null);
+
+  // ---- left panel ----
+  readonly tab = signal<'set' | 'import'>('set');
+  /** Selected set items in the order they were selected; [0] is the primary item. */
+  readonly selection = signal<string[]>([]);
+  readonly primaryId = computed(() => this.selection()[0] ?? null);
+  /** Selected items in selection order (not list order). */
+  readonly selectedItems = computed(() => {
+    const byId = new Map(this.items().map((i) => [i.id, i]));
+    return this.selection().map((id) => byId.get(id)).filter((i): i is SetItem => !!i);
+  });
+  readonly editableSelected = computed(() => this.selectedItems().filter((i) => !this.isReadOnly(i)));
+  readonly readOnlySelectedCount = computed(() => this.selectedItems().length - this.editableSelected().length);
+  /** Height of the set list above the splitter (px), remembered in localStorage. */
+  readonly listHeight = signal(Number(localStorage.getItem('lego.listHeight')) || 260);
+
   readonly loading = signal(false);
   readonly error = signal('');
   private stlBlob: Blob | null = null;
   private defaults: Params = {};
+  /** Default BrickParams from the backend, for components (thumbnails). */
+  readonly defaultsSig = signal<Params>({});
 
   private renderer!: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
@@ -156,9 +156,8 @@ export class App implements AfterViewInit, OnDestroy {
     this.http.get<Params>(`${API}/api/defaults`).subscribe({
       next: (d) => {
         this.defaults = { ...d };
-        this.params = d;
-        this.itemName = this.defaultName();
-        this.generate();
+        this.defaultsSig.set({ ...d });
+        this.params = { ...d };
       },
       error: () => this.error.set('Cannot reach backend at ' + API),
     });
@@ -345,6 +344,7 @@ export class App implements AfterViewInit, OnDestroy {
   selectBag(label: string) {
     this.bagLabel.set(label);
     this.bagParts.set([]);
+    this.partSelection.set([]);
     const s = this.legoSet();
     if (!s || !label) return;
     this.importBusy.set(true);
@@ -381,7 +381,6 @@ export class App implements AfterViewInit, OnDestroy {
     this.legoInfoError.set('');
     if (p.params) {
       this.params = { ...this.defaults, ...p.params };
-      this.itemName = `${p.part_id} ${p.name}`;
     }
     this.showLdraw(p);
     this.legoInfoBusy.set(true);
@@ -474,7 +473,6 @@ export class App implements AfterViewInit, OnDestroy {
     if (!p.params) return;
     this.viewSource.set('parametric');
     this.params = { ...this.defaults, ...p.params };
-    this.itemName = `${p.part_id} ${p.name}`;
     this.generate(this.params, p.part_id);
   }
 
@@ -512,10 +510,44 @@ export class App implements AfterViewInit, OnDestroy {
    * otherwise a read-only reference to the LDraw model. Parts already in the set are skipped.
    */
   addAllToSet() {
+    this.addPartsToSet(this.bagParts());
+  }
+
+  /** Bag table selection (row indexes in selection order); [0] is the part shown in the part card. */
+  readonly partSelection = signal<number[]>([]);
+
+  /** Click shows the part; Ctrl/Cmd+click adds it to (or removes it from) the selection. */
+  onPartClick(p: BagPart, index: number, ev: MouseEvent) {
+    const additive = ev.ctrlKey || ev.metaKey;
+    this.partSelection.set(clickSelect(this.partSelection(), index, additive));
+    if (!additive) {
+      this.viewPart(p);
+      return;
+    }
+    const first = this.partSelection()[0];
+    const primary = first === undefined ? undefined : this.bagParts()[first];
+    if (primary && primary !== this.selectedPart()) this.viewPart(primary); // part card follows the first selected
+  }
+
+  isPartSelected(index: number) {
+    return this.partSelection().includes(index);
+  }
+
+  /** Add the selected bag parts (selection order), with the same rules as "Add all to set". */
+  addSelectedToSet() {
+    const parts = this.bagParts();
+    this.addPartsToSet(this.partSelection().map((i) => parts[i]).filter((p): p is BagPart => !!p));
+  }
+
+  /**
+   * Editable parametric items where the name gives a definition, otherwise a read-only
+   * reference to the LDraw model. Parts already in the set (same id and color) are skipped.
+   */
+  private addPartsToSet(parts: BagPart[]) {
     const have = new Set(this.items().filter((i) => i.partId).map((i) => `${i.partId}|${i.color}`));
     let added = 0, skipped = 0;
     const next: SetItem[] = [];
-    for (const p of this.bagParts()) {
+    for (const p of parts) {
       if (have.has(`${p.part_id}|${p.color}`)) { skipped++; continue; }
       const base = { id: crypto.randomUUID(), name: this.itemNameFor(p), quantity: this.clampQty(p.quantity),
                      partId: p.part_id, color: p.color };
@@ -576,55 +608,137 @@ export class App implements AfterViewInit, OnDestroy {
     return `${p['studs_x']}x${p['studs_y']} ${Number(p['plates_high']) === 1 ? 'plate' : 'brick'}`;
   }
 
-  /** Editor "Add to set": the brick configured in the editor, editable, quantity 1. */
-  addToSet() {
+  /** "New brick": an editable 2x4 brick with the default print settings, selected for editing. */
+  newBrick() {
+    const params = { ...this.defaults };
     const item: SetItem = {
-      id: crypto.randomUUID(),
-      name: this.itemName.trim() || this.defaultName(),
-      kind: 'parametric',
-      origin: 'editor',
-      quantity: 1,
-      params: { ...this.params },
+      id: crypto.randomUUID(), name: this.defaultName(params), kind: 'parametric', origin: 'editor', quantity: 1, params,
     };
     this.items.update((l) => [...l, item]);
-    this.selectedId.set(item.id);
+    this.setSelection([item.id]);
     this.setMessage.set(`Added ${item.name}`);
   }
 
-  select(item: SetItem) {
-    this.selectedId.set(item.id);
+  // ---- selection (set list) ----
+
+  isSelected(item: SetItem) {
+    return this.selection().includes(item.id);
+  }
+
+  /** Click selects the item; Ctrl/Cmd+click adds it to (or removes it from) the selection. */
+  onItemClick(item: SetItem, ev: MouseEvent) {
+    this.setSelection(clickSelect(this.selection(), item.id, ev.ctrlKey || ev.metaKey));
+  }
+
+  /** Select all: list order, so the first item on the list becomes the primary one. */
+  selectAll() {
+    this.setSelection(this.items().map((i) => i.id));
+  }
+
+  unselectAll() {
+    this.setSelection([]);
+  }
+
+  private setSelection(ids: string[]) {
+    const before = this.primaryId();
+    this.selection.set(ids);
+    const primary = this.selectedItems()[0];
+    if (primary && primary.id !== before) this.showItem(primary); // viewer follows the primary item
+  }
+
+  /** Show a set item in the viewer. */
+  private showItem(item: SetItem) {
     if (item.kind === 'stl') {
       this.showLdraw(this.partOf(item)); // read-only mesh from the DB (falls back to the image model)
     } else {
       this.viewSource.set('parametric');
-      this.generate(item.params ?? {}, item.partId ?? null);
+      this.generate({ ...this.defaults, ...item.params }, item.partId ?? null);
     }
-  }
-
-  edit(item: SetItem) {
-    if (this.isReadOnly(item)) return; // meshes have no parameters to edit
-    this.editingId.set(item.id);
-    this.selectedId.set(item.id);
-    this.params = { ...this.defaults, ...item.params };
-    this.itemName = item.name;
-    this.generate();
-  }
-
-  saveToSet() {
-    const id = this.editingId();
-    if (!id) return;
-    const name = this.itemName.trim() || this.defaultName();
-    this.items.update((l) => l.map((i) => (i.id === id && !this.isReadOnly(i) ? { ...i, name, params: { ...this.params } } : i)));
-  }
-
-  cancelEdit() {
-    this.editingId.set(null);
   }
 
   remove(item: SetItem) {
     this.items.update((l) => l.filter((i) => i.id !== item.id));
-    if (this.editingId() === item.id) this.editingId.set(null);
-    if (this.selectedId() === item.id) this.selectedId.set(null);
+    this.setSelection(this.selection().filter((id) => id !== item.id));
+  }
+
+  // ---- details editor: applies to all selected items ----
+
+  private paramOf(item: SetItem, key: string): number | boolean | undefined {
+    if (this.isReadOnly(item)) return undefined; // meshes have no parameters
+    return item.params?.[key] ?? this.defaults[key];
+  }
+
+  /** Value shown for a parameter: from the first selected item (selection order). */
+  fieldValue(key: string) {
+    return fieldState(this.selectedItems(), (i) => this.paramOf(i, key)).value;
+  }
+
+  /** The selected items differ in this parameter (shown with a blue background). */
+  isMixed(key: string) {
+    return fieldState(this.selectedItems(), (i) => this.paramOf(i, key)).mixed;
+  }
+
+  /** Set a parameter on every selected editable item. */
+  setField(key: string, value: unknown) {
+    if (value === null || value === undefined || value === '') return; // empty input: keep values
+    const v = typeof value === 'boolean' ? value : Number(value);
+    if (typeof v === 'number' && !Number.isFinite(v)) return;
+    const ids = new Set(this.editableSelected().map((i) => i.id));
+    this.items.update((l) => l.map((i) => (ids.has(i.id) ? { ...i, params: { ...this.defaults, ...i.params, [key]: v } } : i)));
+    this.schedulePreview();
+  }
+
+  qtyValue() {
+    return fieldState(this.selectedItems(), (i) => i.quantity).value;
+  }
+
+  qtyMixed() {
+    return fieldState(this.selectedItems(), (i) => i.quantity).mixed;
+  }
+
+  /** Quantity applies to all selected items, read-only ones included. */
+  setSelectedQuantity(value: unknown) {
+    if (value === null || value === undefined || value === '') return;
+    const quantity = this.clampQty(value);
+    const ids = new Set(this.selection());
+    this.items.update((l) => l.map((i) => (ids.has(i.id) ? { ...i, quantity } : i)));
+  }
+
+  /** Name: only editable when a single item is selected. */
+  renameSelected(name: string) {
+    const item = this.selectedItems()[0];
+    if (!item || this.selection().length !== 1) return;
+    this.items.update((l) => l.map((i) => (i.id === item.id ? { ...i, name } : i)));
+  }
+
+  private previewTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Regenerate the primary item's preview shortly after the last change. */
+  private schedulePreview() {
+    if (this.previewTimer) clearTimeout(this.previewTimer);
+    this.previewTimer = setTimeout(() => {
+      this.previewTimer = null;
+      const primary = this.selectedItems()[0];
+      if (primary && !this.isReadOnly(primary)) this.showItem(primary);
+    }, 400);
+  }
+
+  // ---- splitter between the set list and the details ----
+
+  startResize(ev: PointerEvent) {
+    ev.preventDefault();
+    const startY = ev.clientY;
+    const startH = this.listHeight();
+    const panel = (ev.target as HTMLElement).closest('.set-tab') as HTMLElement | null;
+    const maxH = Math.max(120, (panel?.clientHeight ?? 800) - 160);
+    const move = (e: PointerEvent) => this.listHeight.set(Math.min(maxH, Math.max(80, startH + e.clientY - startY)));
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      localStorage.setItem('lego.listHeight', String(this.listHeight()));
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
   }
 
   async saveSet() {
@@ -692,10 +806,9 @@ export class App implements AfterViewInit, OnDestroy {
       });
       this.setName.set(String(d.name ?? 'My set'));
       this.items.set(items);
-      this.editingId.set(null);
-      this.selectedId.set(null);
+      this.selection.set([]);
       this.error.set('');
-      if (items.length) this.select(items[0]);
+      if (items.length) this.setSelection([items[0].id]);
     } catch (e) {
       this.error.set('Invalid set file: ' + e);
     }

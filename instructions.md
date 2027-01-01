@@ -64,13 +64,13 @@ R2.8.5) Verified: a 1x1 round brick and a 2x12 plate cover 0.3 : 1 of the screen
 
 ### R3 Set management [done]
 R3.1) Every model can be added to a named set; each item has an editable name.
-R3.1.1) Editor: "Add to set" adds the brick configured in the editor (quantity 1).
-R3.1.2) Bag part: one "Add to set" button adds the model shown in the viewer (LDraw, image-based or parametric), with the bag quantity (R4.7).
+R3.1.1) "New brick" (Set tab) adds an editable 2x4 brick with the default print settings (quantity 1) and selects it for editing.
+R3.1.2) Bag parts are added from the Import tab: the model shown in the viewer, the selected parts, or all parts of the bag (R4.7).
 R3.1.3) Item names include the part color (e.g. "3460 Plate 1 x 8 (Black)"), because a bag can hold the same part in several colors.
 R3.2) The set name can be set and changed.
-R3.3) The set view lists the items; selecting an item shows its brick in the 3D viewer.
-R3.4) "Edit" loads an item into the G1 editor; "Save back to set" writes the changes back; "Stop editing" leaves edit mode.
-R3.4.1) Items that cannot be edited are read-only: LDraw models are meshes without parameters. They show a lock, their Edit button is disabled, and "Save back to set" never changes them; name and quantity can still be changed.
+R3.3) The set list shows the items (lock for read-only, name, quantity, remove button); the primary selected item (R3.10) is shown in the 3D viewer.
+R3.4) The selected items are edited in the details area below the list (R3.9), with the G1 editor fields; changes are written to the items at once (no separate Edit / Save back step) and the primary item's preview is regenerated shortly after the last change.
+R3.4.1) Items that cannot be edited are read-only: LDraw models are meshes without parameters. They show a lock, their parameters are never changed, and the details area notes how many read-only items are selected; name and quantity can still be changed.
 R3.4.2) Editable items: editor bricks, parts with a parametric definition from their name, and image-based reconstructions (their detected parameters, including side studs).
 R3.4.3) Read-only items store a reference to the part (part id, color); selecting one shows the LDraw STL from the DB (with the image-based fallback of R7.2 if LDraw has no model).
 R3.5) Items can be removed from the set.
@@ -82,10 +82,27 @@ R3.7.1) "Load set…" opens a file picker and reads a set JSON file.
 R3.7.2) Invalid files are rejected with an error message.
 R3.7.3) Set files are version 2 (items with kind parametric/stl, origin, quantity, part id and color); version 1 files load as editable bricks with quantity 1.
 R3.8) Quantity
-R3.8.1) Every set item has a quantity (1-999), editable in the set list; it is saved in the set file.
+R3.8.1) Every set item has a quantity (1-999), shown in the set list and edited in the details area (for all selected items, R3.11); it is saved in the set file.
 R3.8.2) Parts from a bag start with the bag quantity, editor bricks with 1.
 R3.8.3) The set shows the number of items and the total number of pieces to print.
 R3.8.4) The quantity will be used when laying out print plates for 3D printing (later requirement).
+R3.9) Left panel layout
+R3.9.1) The left panel has two tabs: "Set" (set save/load and the item list with its details) and "Import from sites" (R4.8). The tab label shows the number of set items.
+R3.9.2) Set tab, top to bottom: set name, Save set / Load set, Select all / Unselect all / New brick, the item list, a movable splitter, and the details of the selected items.
+R3.9.3) The splitter can be dragged to change the height of the list against the details area; the height is remembered in the browser.
+R3.9.4) Only the tab contents scroll; the viewer hints and errors stay at the bottom of the panel. "Download STL" and "Same scale for all items" are in the viewer.
+R3.10) Selection in the set list
+R3.10.1) Click selects only that item; Ctrl+click (Cmd+click on macOS) adds the item to the selection, or removes it if it is already selected.
+R3.10.2) The selection keeps the order in which items were selected. The first selected item is the primary item: highlighted blue and shown in the viewer; the other selected items are highlighted light blue.
+R3.10.3) "Select all" selects every item in list order, so the first item on the list becomes the primary item; "Unselect all" clears the selection.
+R3.11) Editing several items at once
+R3.11.1) The details fields (size, hollow/studs, print tolerances such as clearances, Lego dimensions, quantity) apply to all selected items.
+R3.11.2) When the selected items do not all have the same value for a field, the field has a blue background; the value shown is the primary item's (first in the order of selection, not first on the list).
+R3.11.3) Changing a field sets the new value on all selected items (parameters on the editable ones, quantity on all).
+R3.11.4) The name can only be edited when exactly one item is selected.
+R3.11.5) The details area shows a picture of each selected item (selection order, primary item framed blue, the others light blue, read-only ones with a lock), as many as fit in two rows; a "+N more" tile counts the rest.
+R3.11.6) The picture is the item's own model rendered small (so edits show); read-only items whose LDraw STL is not in the DB show the lego.com photo, otherwise "no picture yet".
+R3.11.7) Pictures only use data already in the DB (cached_only requests, never scraping) and are loaded only for the tiles that fit, after edits have settled.
 
 ### R4 Download of bag inventories from brickbaginventory.com [done]
 R4.1) The set is found like a user would: open www.brickbaginventory.com, type the set number (e.g. 21349) into the search box and open the single matching set.
@@ -95,9 +112,13 @@ R4.4) The parts of the selected bag are listed with LEGO part ID, color, name an
 R4.5) The part IDs of a bag can be downloaded as CSV ("Download IDs (CSV)").
 R4.6) Set and bag lists are cached in memory for one hour.
 R4.7) Parts can be added to the app's set (G3.2.3)
-R4.7.1) "Add to set" in the part card adds the model shown in the viewer, with the bag quantity; the button names what will be added and whether it is read-only. It is disabled while no valid model is shown.
+R4.7.1) "Add shown model to set" in the part card adds the model shown in the viewer, with the bag quantity; the button names what will be added and whether it is read-only. It is disabled while no valid model is shown.
 R4.7.2) "Add all to set" adds every part of the bag: as an editable parametric item when the name gives a definition, otherwise as a read-only reference to the LDraw model.
 R4.7.3) Parts already in the set (same part id and color) are skipped; a message reports how many were added, how many are read-only and how many were skipped.
+R4.7.4) "Add selected to set" adds the selected bag parts (R4.8.2), with the same rules as "Add all to set".
+R4.8) Import tab
+R4.8.1) The "Import from sites" tab holds the LEGO set lookup, the refresh option, the bag selection, the list of the bag's parts, the part card and the add buttons.
+R4.8.2) Bag parts list: click shows the part (part card and viewer); Ctrl+click adds the part to the selection (or removes it). As in the set list, the first selected part is blue and the others light blue.
 
 ### R5 Browser automation [done]
 R5.1) Websites are accessed with Playwright driving the installed Chrome (or Edge as fallback); no separate browser download.

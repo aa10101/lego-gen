@@ -180,17 +180,21 @@ def _info_response(design_id: str, info: dict, images: list[str], source: str, s
 
 
 @app.get("/api/lego-parts/{design_id}")
-def lego_part(design_id: str, refresh: bool = False) -> dict:
+def lego_part(design_id: str, refresh: bool = False, cached_only: bool = False) -> dict:
     """Official lego.com Pick a Brick info (name, category, images) for a part ID.
 
-    Served from the DB when present, unless refresh=true.
+    Served from the DB when present, unless refresh=true. cached_only=true never scrapes
+    (404 when the part is not in the DB); used for thumbnails.
     """
     _check_part_id(design_id)
     if not refresh:
         row = store.get_info(design_id)
         if row:
-            activity.log(f"Part {design_id} info loaded from DB (saved {row['updated_at']})", "ok")
+            if not cached_only:
+                activity.log(f"Part {design_id} info loaded from DB (saved {row['updated_at']})", "ok")
             return _info_response(design_id, row["info"], row["images"], "db", row["updated_at"])
+    if cached_only:
+        raise HTTPException(404, f"Part {design_id} info is not in the DB")
     try:
         info, images = scraper.lookup_lego_part(design_id)
     except Exception as e:
@@ -210,12 +214,18 @@ def lego_part_image(design_id: str, name: str) -> Response:
 
 
 @app.get("/api/ldraw/{part_id}.stl")
-def ldraw_stl(part_id: str, refresh: bool = False) -> Response:
+def ldraw_stl(part_id: str, refresh: bool = False, cached_only: bool = False) -> Response:
     """Official LDraw geometry of a part as STL. Served from the DB unless refresh=true.
 
     A part that is not in the LDraw library is remembered too (404 from DB).
+    cached_only=true never scrapes (404 when the STL is not in the DB); used for thumbnails.
     """
     _check_part_id(part_id)
+    if cached_only:
+        row = store.get_stl(part_id, "ldraw")
+        if row and row["status"] == "ok":
+            return _stl_response(row["stl"], f"{part_id}_ldraw.stl", "db", row["updated_at"])
+        raise HTTPException(404, f"LDraw STL for {part_id} is not in the DB")
     if not refresh:
         row = store.get_stl(part_id, "ldraw")
         if row:
