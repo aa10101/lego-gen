@@ -27,3 +27,9 @@ rect.bed { fill: #3a3f47; }
 rect.margin { fill: none; stroke: #6f7782; stroke-width: 1; stroke-dasharray: 4 3; }
 rect.piece { fill: #d32f2f; stroke: #ffb4b4; stroke-width: .6; }
 rect.piece.rot { fill: #e57373; }
+.template { background: #fff; border: 1px solid #c8d3da; border-radius: 4px; padding: 6px 8px; margin-bottom: 6px; }
+.warn { color: #8a5a00; background: #fff4dc; border-radius: 3px; padding: 4px 6px; font-size: 12px; }
+.note { margin-top: 2px; color: #2f5c75; }
+.note.warn { color: #8a5a00; }
+.actions.tpl { margin-top: 4px; gap: 6px; }
+.actions.tpl button { padding: 5px; font-size: 12px; }

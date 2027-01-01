@@ -1,4 +1,4 @@
-﻿import io
+import io
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -63,21 +63,74 @@ def test_arrange_rotates_long_items_and_reports_items_that_do_not_fit():
         export.arrange([(50, 50)] * 5, export.PlateOptions(bed_width=60, bed_depth=60, multiple_plates=False))
 
 
-def test_3mf_has_one_object_per_item_and_one_build_item_per_copy():
+def _fake_template(printer="Bambu Lab X2D 0.4 nozzle", area=("0x0", "256x0", "256x256", "0x256")):
+    import json
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("3D/3dmodel.model", '<model><metadata name="Application">BambuStudio-02.06.00.51</metadata></model>')
+        z.writestr("Metadata/project_settings.config", json.dumps({
+            "printer_settings_id": printer, "printer_model": "Bambu Lab X2D", "printable_area": list(area),
+            "nozzle_diameter": ["0.4", "0.4"], "version": "02.06.00.51"}))
+    return buf.getvalue()
+
+
+def test_plate_grid_matches_bambu_studio():
+    # measured with the Bambu Studio 2.8 CLI: 5 plates on a 200 mm bed -> 3 columns, stride 240 mm, rows go to -Y
+    assert [export.plate_columns(n) for n in (1, 2, 3, 4, 5, 9, 10)] == [1, 2, 2, 2, 3, 3, 4]
+    assert [export.plate_origin(i, 5, 200, 200) for i in range(5)] == [
+        (0, 0), (240, 0), (480, 0), (0, -240), (240, -240)]
+
+
+def _read_3mf(data):
+    z = zipfile.ZipFile(io.BytesIO(data))
+    root = ET.fromstring(z.read("3D/3dmodel.model"))
+    cfg = ET.fromstring(z.read("Metadata/model_settings.config"))
+    return z, root, cfg
+
+
+def test_3mf_is_a_bambu_project_with_plates():
     stl = main._stl_bytes(BrickParams(studs_x=2, studs_y=4))
     mesh = export.to_mesh(stl)
     assert abs(mesh.size[0] - 15.8) < 0.01 and abs(mesh.size[1] - 31.8) < 0.01 and mesh.vertices[:, 2].min() == 0
-    opt = export.PlateOptions()
-    pl, _ = export.arrange([mesh.size[:2]] * 3, opt)
-    data = export.write_3mf([("2x4 brick", mesh)], [0, 0, 0], pl, opt, "test")
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
-        assert {"[Content_Types].xml", "_rels/.rels", "3D/3dmodel.model"} <= set(z.namelist())
-        root = ET.fromstring(z.read("3D/3dmodel.model"))
-    assert root.get("unit") == "millimeter"
-    assert len(root.findall("m:resources/m:object", NS)) == 1
+    opt = export.PlateOptions(bed_width=60, bed_depth=60)
+    pl, plates = export.arrange([mesh.size[:2]] * 5, opt)
+    assert plates == 3  # 2 bricks fit per 60 mm plate with 6 mm spacing
+    data = export.write_3mf([("2x4 brick", mesh)], [0] * 5, pl, opt, "test", plates=plates)
+    z, root, cfg = _read_3mf(data)
+    assert root.get("requiredextensions") == "p"
+    objs = root.findall("m:resources/m:object", NS)
+    assert len(objs) == 5 and all(o.find("m:components/m:component", NS) is not None for o in objs)
+    assert [n for n in z.namelist() if n.startswith("3D/Objects/")] == ["3D/Objects/object_1.model"]  # shared mesh
     items = root.findall("m:build/m:item", NS)
-    assert len(items) == 3 and all(i.get("objectid") == "1" for i in items)
+    assert len(items) == 5
+    plate_of = {}
+    for plate in cfg.findall("plate"):
+        pid = int(plate.find("metadata[@key='plater_id']").get("value"))
+        for inst in plate.findall("model_instance"):
+            plate_of[inst.find("metadata[@key='object_id']").get("value")] = pid
+    assert sorted(set(plate_of.values())) == [1, 2, 3] and len(plate_of) == 5
+    for it in items:  # every piece lies inside the area of its own plate
+        x, y = (float(v) for v in it.get("transform").split()[9:11])
+        ox, oy = export.plate_origin(plate_of[it.get("objectid")] - 1, plates, 60, 60)
+        assert ox <= x <= ox + 60 and oy <= y <= oy + 60
+    assert "Metadata/project_settings.config" not in z.namelist()  # no template given
 
+
+def test_template_gives_bed_size_and_project_settings(client):
+    r = client.put("/api/bambu-template?filename=x2d.3mf", content=_fake_template())
+    assert r.status_code == 200 and r.json()["template"]["bed"] == [256, 256]
+    assert client.get("/api/bambu-template").json()["template"]["printer_settings_id"] == "Bambu Lab X2D 0.4 nozzle"
+    items = [{"name": "2x2 plate", "kind": "parametric", "quantity": 2, "params": {"studs_x": 2, "studs_y": 2, "plates_high": 1}}]
+    s = _wait(client, client.post("/api/export", json={"format": "3mf", "items": items,
+                                                        "plate": {"bed_width": 100, "bed_depth": 100}}).json()["id"])
+    assert s["state"] == "done" and s["bed"] == [256, 256] and "X2D" in s["template"]
+    z, root, _ = _read_3mf(client.get(f"/api/export/{s['id']}/download").content)
+    assert "Metadata/project_settings.config" in z.namelist()
+    assert root.find("m:metadata[@name='Application']", NS).text == "BambuStudio-02.06.00.51"
+    bad = client.put("/api/bambu-template", content=b"not a zip")
+    assert bad.status_code == 422
+    assert client.delete("/api/bambu-template").status_code == 204
+    assert client.get("/api/bambu-template").json()["template"] is None
 
 def _wait(client, job_id):
     for _ in range(200):

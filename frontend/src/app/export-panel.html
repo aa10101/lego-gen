@@ -25,20 +25,45 @@
     @if (exampleNames()) { (e.g. <code>{{ exampleNames() }}</code>) }.
     {{ canPickFolder ? 'You choose the folder when you click Export.' : 'This browser cannot write into a folder: you get a ZIP file.' }}</p>
 } @else {
-  <h2>Plate (3MF)</h2>
-  <label>Printer bed
-    <select [ngModel]="bedId" (ngModelChange)="onBed($event)">
-      @for (b of beds; track b.id) { <option [value]="b.id">{{ b.label }}</option> }
-    </select>
-  </label>
-  <div class="row">
-    <label>Bed width X (mm)
-      <input type="number" min="20" step="1" [(ngModel)]="plate.bed_width" (ngModelChange)="bedId = 'custom'" />
-    </label>
-    <label>Bed depth Y (mm)
-      <input type="number" min="20" step="1" [(ngModel)]="plate.bed_depth" (ngModelChange)="bedId = 'custom'" />
-    </label>
+  <h2>Bambu Studio printer template</h2>
+  @if (template(); as t) {
+    <div class="template">
+      <strong>{{ t.printer_settings_id || t.printer_model }}</strong> · bed {{ t.bed[0] }} × {{ t.bed[1] }} mm
+      @if (t.nozzles > 1) { · {{ t.nozzles }} nozzles }
+      <div class="hint">From {{ t.source }} ({{ t.application }}); process: {{ t.print_settings_id || 'from the template' }}</div>
+    </div>
+    <label class="check"><input type="checkbox" [(ngModel)]="plate.use_template" /> Use the template (Bambu Studio keeps the plates)</label>
+  } @else {
+    <p class="warn">No printer template. Bambu Studio only keeps the plates of a 3MF that carries printer
+      settings; without them it loads the geometry only, on one plate.</p>
+  }
+  <div class="actions tpl">
+    <button (click)="tplInput.click()" title="Any project (.3mf) saved by Bambu Studio for your printer: File > Save Project">
+      {{ template() ? 'Replace template…' : 'Set printer template…' }}
+    </button>
+    @if (template()) { <button (click)="removeTemplate()">Remove</button> }
+    <input #tplInput type="file" accept=".3mf" hidden (change)="setTemplate($event)" />
   </div>
+  @if (templateMsg()) { <p class="hint">{{ templateMsg() }}</p> }
+
+  <h2>Plate (3MF)</h2>
+  @if (templateActive()) {
+    <p class="hint">Bed {{ plate.bed_width }} × {{ plate.bed_depth }} mm from the printer template.</p>
+  } @else {
+    <label>Printer bed
+      <select [ngModel]="bedId" (ngModelChange)="onBed($event)">
+        @for (b of beds; track b.id) { <option [value]="b.id">{{ b.label }}</option> }
+      </select>
+    </label>
+    <div class="row">
+      <label>Bed width X (mm)
+        <input type="number" min="20" step="1" [(ngModel)]="plate.bed_width" (ngModelChange)="bedId = 'custom'" />
+      </label>
+      <label>Bed depth Y (mm)
+        <input type="number" min="20" step="1" [(ngModel)]="plate.bed_depth" (ngModelChange)="bedId = 'custom'" />
+      </label>
+    </div>
+  }
   <div class="row">
     <label>Distance between items (mm)
       <input type="number" min="0" step="0.5" [(ngModel)]="plate.spacing" />
@@ -56,9 +81,9 @@
   <label class="check"><input type="checkbox" [(ngModel)]="plate.allow_rotation" /> Allow 90° rotation for a better fit</label>
   <label class="check"><input type="checkbox" [(ngModel)]="plate.center" /> Center the items on the plate</label>
   <label class="check"><input type="checkbox" [(ngModel)]="plate.multiple_plates" /> Use more plates when the items do not fit</label>
-  <label class="check"><input type="checkbox" [(ngModel)]="plate.instances" /> Copies share one object (smaller file)</label>
-  <p class="hint">Items keep their print orientation (studs up). Slicer settings such as layer height, infill and
-    supports are set in Bambu Studio after opening the file.</p>
+  <label class="check"><input type="checkbox" [(ngModel)]="plate.instances" /> Copies share one mesh (smaller file)</label>
+  <p class="hint">Items keep their print orientation (studs up). With a template, the printer, process and
+    filament settings of the template project are used (e.g. supports); change them in Bambu Studio if needed.</p>
 }
 
 <div class="actions">
@@ -75,6 +100,7 @@
     } @else if (s.state === 'done') {
       <div><strong>{{ s.result_name }}</strong> · {{ s.format === 'stl' ? s.files.length + ' STL file(s)' : s.plates + ' plate(s), ' + s.layout.length + ' piece(s)' }} · {{ s.seconds }} s</div>
     }
+    @for (n of s.notes; track $index) { <div class="note" [class.warn]="!s.template">{{ n }}</div> }
     @for (e of s.errors; track $index) { <div class="err">⚠ {{ e }}</div> }
   </div>
   @if (s.state === 'done' && s.format === '3mf') {

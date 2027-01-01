@@ -239,13 +239,23 @@ R13.3.1) One STL file per piece, named "<item name>_<n>.stl" with n = 1 .. quant
 R13.3.2) Characters that are not allowed in file names are replaced; items with the same name get " (2)", " (3)" ... so no file is overwritten.
 R13.3.3) The folder is chosen when Export is clicked (folder picker, Chrome/Edge); browsers without a folder picker get a ZIP file with the same files.
 R13.4) Format 2: one .3mf file, a plate set for 3D printing
-R13.4.1) All pieces are arranged on the print bed and saved as one standard 3MF file (millimeters), which Bambu Studio, Orca Slicer and PrusaSlicer open.
+R13.4.1) All pieces are arranged on the print bed and saved as one 3MF file in Bambu Studio project format (3MF core + production extension, millimeters), which Orca Slicer and PrusaSlicer also open.
 R13.4.2) Bambu Studio-like options: printer bed preset or custom bed size (X, Y), distance between items, edge margin, arrange order (largest first or set order), allow 90 degree rotation, center the items on the plate, use more plates when the items do not fit, copies share one object.
-R13.4.3) Defaults: 256 x 256 mm bed, 6 mm between items, 5 mm edge margin, rotation on, centered, more plates on, shared objects on. The bed size of the Bambu Lab X2D is to be confirmed and set with "Custom size" if it differs.
+R13.4.3) Defaults: 256 x 256 mm bed (the Bambu Lab X2D bed, confirmed from an X2D project), 6 mm between items, 5 mm edge margin, rotation on, centered, more plates on, shared meshes on.
 R13.4.4) Items keep their print orientation (studs up) and stand on the bed (z = 0); items that do not fit the bed even when rotated are reported.
-R13.4.5) Additional plates are placed beside the first plate in the file (20 % of the bed width apart); Bambu Studio's own plate assignment is not written (not verified), so extra plates may need "Arrange" in the slicer.
+R13.4.5) Plates are written the way Bambu Studio stores them
+R13.4.5.1) Every piece is its own object made of one component; the mesh is in 3D/Objects/object_N.model (pieces of one item share the mesh file when "copies share one mesh" is on); objects, components and build items have UUIDs.
+R13.4.5.2) Metadata/model_settings.config lists every object (name, extruder 1, part) and one <plate> per plate with its model instances.
+R13.4.5.3) Pieces are placed at Bambu Studio's plate positions: plates form a grid with compute_colum_count(plate count) columns, one bed plus 20 % apart, further rows towards negative Y.
 R13.4.6) After the export the tab shows a preview of each plate with the placed pieces (rotated pieces lighter).
-R13.4.7) Slicer settings (layer height, infill, supports, filament) are not part of the export; they are set in the slicer.
+R13.4.7) Without a printer template the export has no slicer settings (layer height, infill, supports, filament); they are set in the slicer.
+R13.4.8) Bambu Studio printer template
+R13.4.8.1) Bambu Studio only restores the plates of a 3MF when it accepts the file's project settings (otherwise "The 3mf file has invalid config, load geometry data only" and everything lands on one plate). These printer-specific settings come from a template: any project saved by Bambu Studio for the target printer.
+R13.4.8.2) The Export tab shows the template (printer, bed size, number of nozzles, process, source file and Bambu Studio version) and lets the user set, replace or remove it; the template is stored on the backend (backend/data).
+R13.4.8.3) With a template, the export includes its Metadata/project_settings.config, uses the template's Bambu Studio version as the file's application, and takes the bed size from the template's printable area (the bed fields are then not editable).
+R13.4.8.4) The template's process and filament settings (e.g. supports) come with it; the UI says so.
+R13.4.8.5) Without a template the UI warns that Bambu Studio will load the geometry only, on one plate.
+R13.4.8.6) Verified with Bambu Studio 2.8.2 and an X2D template: the CLI sliced both plates of an export (plate_1.gcode, plate_2.gcode, return code 0), and a whole-set export (106 pieces) round-tripped with 2 plates (69 + 37 objects).
 R13.5) Where the models come from
 R13.5.1) Editable items: their parametric STL (from the DB when already generated with the same parameters).
 R13.5.2) Read-only items: the LDraw STL from the DB, fetched from the LDraw site if missing; parts without an LDraw model use their image-based model.

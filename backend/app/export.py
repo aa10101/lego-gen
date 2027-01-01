@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import re
 import struct
 import threading
@@ -47,7 +48,8 @@ class PlateOptions(BaseModel):
     order: str = Field("largest", pattern="^(largest|set)$", description="Arrange largest first, or in set order")
     center: bool = Field(True, description="Center the arrangement on each plate")
     multiple_plates: bool = Field(True, description="Use more plates when the items do not fit on one")
-    instances: bool = Field(True, description="Copies of an item share one object (smaller file)")
+    instances: bool = Field(True, description="Copies of an item share one mesh (smaller file)")
+    use_template: bool = Field(True, description="Include the Bambu Studio printer template (needed for plates)")
 
 
 class ExportRequest(BaseModel):
@@ -186,65 +188,236 @@ def arrange(footprints: list[tuple[float, float]], opt: PlateOptions) -> tuple[l
     return placements, len(plates)
 
 
+# ---------- Bambu Studio printer template (project settings) ----------
+#
+# Bambu Studio only restores the plates of a 3MF (Metadata/model_settings.config) when it also
+# accepts the file's project settings (Metadata/project_settings.config, ~550 printer/process/
+# filament keys for one specific printer). Those cannot be invented, so they are taken from a
+# template: any project saved by Bambu Studio for the target printer.
+
+
+class TemplateError(Exception):
+    pass
+
+
+def _template_path():
+    from . import store  # late import: tests redirect store.DB_PATH
+    return store.DB_PATH.parent / "bambu_template.json"
+
+
+def parse_template(data: bytes, filename: str) -> dict:
+    """Read printer settings, bed size and Bambu Studio version from a Bambu Studio project 3MF."""
+    import json
+
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise TemplateError("not a 3MF file (it is not a ZIP archive)")
+    names = set(z.namelist())
+    if "Metadata/project_settings.config" not in names:
+        raise TemplateError("the file has no Metadata/project_settings.config; save a project in Bambu Studio "
+                            "(File > Save Project) for your printer and use that file")
+    settings_text = z.read("Metadata/project_settings.config").decode("utf-8")
+    try:
+        settings = json.loads(settings_text)
+    except ValueError:
+        raise TemplateError("Metadata/project_settings.config is not valid JSON")
+    model = z.read("3D/3dmodel.model").decode("utf-8", "ignore") if "3D/3dmodel.model" in names else ""
+    app = re.search(r'<metadata name="Application">([^<]*)</metadata>', model)
+    application = app.group(1) if app and app.group(1).startswith("BambuStudio-") else f"BambuStudio-{settings.get('version', '02.00.00.00')}"
+    area = settings.get("printable_area") or []
+    pts = [tuple(float(v) for v in p.split("x")) for p in area if "x" in p]
+    if not pts:
+        raise TemplateError("the template has no printable_area (bed size)")
+    bed_w = max(x for x, _ in pts) - min(x for x, _ in pts)
+    bed_d = max(y for _, y in pts) - min(y for _, y in pts)
+    return {
+        "source": filename,
+        "printer_model": settings.get("printer_model") or "",
+        "printer_settings_id": settings.get("printer_settings_id") or "",
+        "print_settings_id": settings.get("print_settings_id") or "",
+        "nozzles": len(settings.get("nozzle_diameter") or []),
+        "bed": [round(bed_w, 3), round(bed_d, 3)],
+        "application": application,
+        "project_settings": settings_text,
+    }
+
+
+def save_template(data: bytes, filename: str) -> dict:
+    import json
+
+    tpl = parse_template(data, filename)
+    tpl["saved_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    path = _template_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(tpl), encoding="utf-8")
+    log(f"Bambu printer template set: {tpl['printer_settings_id'] or tpl['printer_model']} "
+        f"(bed {tpl['bed'][0]:g} x {tpl['bed'][1]:g} mm) from {filename}", "ok")
+    return tpl
+
+
+def load_template() -> dict | None:
+    import json
+
+    path = _template_path()
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        logger.warning("unreadable Bambu template %s", path)
+        return None
+
+
+def delete_template() -> None:
+    _template_path().unlink(missing_ok=True)
+
+
+def template_info(tpl: dict | None) -> dict | None:
+    """Template summary for the UI (without the large settings text)."""
+    return None if tpl is None else {k: v for k, v in tpl.items() if k != "project_settings"}
+
+
 # ---------- writers ----------
 
+# Bambu Studio lays plates out in a grid: columns = compute_colum_count(plate count), each plate
+# one bed plus 20 % further (LOGICAL_PART_PLATE_GAP), rows going to negative Y
+# (PartPlate.cpp compute_shape_position; confirmed with the Bambu Studio 2.8 CLI).
+PLATE_GAP = 0.2
+
+
+def plate_columns(count: int) -> int:
+    v = math.sqrt(count)
+    r = round(v)
+    return int(r + 1 if v > r else r)
+
+
+def plate_origin(index: int, count: int, bed_w: float, bed_d: float) -> tuple[float, float]:
+    cols = plate_columns(count)
+    row, col = divmod(index, cols)
+    return col * bed_w * (1 + PLATE_GAP), -row * bed_d * (1 + PLATE_GAP)
+
+
+_NS = ('xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+       'xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" '
+       'xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p"')
 _CONTENT_TYPES = """<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
  <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+ <Default Extension="png" ContentType="image/png"/>
+ <Default Extension="gcode" ContentType="text/x.gcode"/>
 </Types>"""
 _RELS = """<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
- <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+ <Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
 </Relationships>"""
-PLATE_GAP = 0.2  # further plates are placed beside the first one, 20 % of the bed width apart
+_IDENTITY = "1 0 0 0 1 0 0 0 1 0 0 0"
+_IDENTITY_4X4 = "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"
 
 
 def _xml_attr(s: str) -> str:
     return (s.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;"))
 
 
-def write_3mf(meshes: list[tuple[str, Mesh]], pieces: list[int], placements: list[Placement],
-              opt: PlateOptions, title: str) -> bytes:
-    """meshes: (name, mesh) per set item; pieces[i] = item index of printed piece i."""
+def _mesh_model(mesh_id: int, mesh: Mesh) -> str:
     out = io.StringIO()
-    out.write('<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" '
-              'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">\n')
-    out.write(f' <metadata name="Title">{_xml_attr(title)}</metadata>\n')
-    out.write(' <metadata name="Application">Lego Generator for 3d printing</metadata>\n <resources>\n')
+    out.write(f'<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" {_NS}>\n')
+    out.write(' <metadata name="BambuStudio:3mfVersion">1</metadata>\n <resources>\n')
+    out.write(f'  <object id="{mesh_id}" p:UUID="{uuid.uuid4()}" type="model">\n   <mesh>\n    <vertices>\n')
+    out.write("".join(f'     <vertex x="{x:.5f}" y="{y:.5f}" z="{z:.5f}"/>\n' for x, y, z in mesh.vertices))
+    out.write("    </vertices>\n    <triangles>\n")
+    out.write("".join(f'     <triangle v1="{a}" v2="{b}" v3="{c}"/>\n' for a, b, c in mesh.triangles))
+    out.write("    </triangles>\n   </mesh>\n  </object>\n </resources>\n <build/>\n</model>\n")
+    return out.getvalue()
 
-    def write_object(obj_id: int, name: str, mesh: Mesh) -> None:
-        out.write(f'  <object id="{obj_id}" type="model" name="{_xml_attr(name)}">\n   <mesh>\n    <vertices>\n')
-        out.write("".join(f'     <vertex x="{x:.5f}" y="{y:.5f}" z="{z:.5f}"/>\n' for x, y, z in mesh.vertices))
-        out.write("    </vertices>\n    <triangles>\n")
-        out.write("".join(f'     <triangle v1="{a}" v2="{b}" v3="{c}"/>\n' for a, b, c in mesh.triangles))
-        out.write("    </triangles>\n   </mesh>\n  </object>\n")
 
-    # object per set item (shared by its copies), or per piece when instances are off
-    build: list[tuple[int, Placement]] = []
-    if opt.instances:
-        for item_idx, (name, mesh) in enumerate(meshes):
-            if item_idx in pieces:
-                write_object(item_idx + 1, name, mesh)
-        build = [(pieces[p.piece] + 1, p) for p in placements]
-    else:
-        for p in placements:
-            name, mesh = meshes[pieces[p.piece]]
-            write_object(p.piece + 1, f"{name} #{p.piece + 1}", mesh)
-            build.append((p.piece + 1, p))
-    out.write(" </resources>\n <build>\n")
-    for obj_id, p in build:
-        tx = p.x + p.plate * opt.bed_width * (1 + PLATE_GAP)
+def write_3mf(meshes: list[tuple[str, Mesh]], pieces: list[int], placements: list[Placement],
+              opt: PlateOptions, title: str, plates: int = 1, template: dict | None = None) -> bytes:
+    """A Bambu Studio project 3MF (3MF core + production extension), also readable by other slicers.
+
+    meshes: (name, mesh) per set item; pieces[i] = item index of printed piece i.
+    Every piece is its own object (Bambu Studio assigns objects to plates); with opt.instances the
+    pieces of one item share one mesh file, otherwise each piece gets its own copy of the mesh.
+    With a template, its project settings are included so Bambu Studio loads the plates.
+    """
+    files: dict[str, str] = {}
+    mesh_file_of_item: dict[int, tuple[str, int]] = {}
+    objects: list[tuple[int, int, str, int, Placement]] = []  # (object id, mesh id, path, faces, placement)
+    next_file = 1
+    for p in placements:
+        item = pieces[p.piece]
+        name, mesh = meshes[item]
+        if opt.instances and item in mesh_file_of_item:
+            path, mesh_id = mesh_file_of_item[item]
+        else:
+            mesh_id = 2 * next_file - 1
+            path = f"/3D/Objects/object_{next_file}.model"
+            files[path[1:]] = _mesh_model(mesh_id, mesh)
+            mesh_file_of_item[item] = (path, mesh_id)
+            next_file += 1
+        objects.append((2 * (len(objects) + 1), mesh_id, path, len(mesh.triangles), p))
+
+    app = template["application"] if template else "Lego Generator for 3d printing"
+    main = io.StringIO()
+    main.write(f'<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" {_NS}>\n')
+    main.write(f' <metadata name="Application">{_xml_attr(app)}</metadata>\n')
+    main.write(' <metadata name="BambuStudio:3mfVersion">1</metadata>\n')
+    main.write(f' <metadata name="CreationDate">{time.strftime("%Y-%m-%d")}</metadata>\n')
+    main.write(' <metadata name="Description">Created with Lego Generator for 3d printing</metadata>\n')
+    main.write(f' <metadata name="Title">{_xml_attr(title)}</metadata>\n <resources>\n')
+    for obj_id, mesh_id, path, _, _ in objects:
+        main.write(f'  <object id="{obj_id}" p:UUID="{uuid.uuid4()}" type="model">\n   <components>\n')
+        main.write(f'    <component p:path="{path}" objectid="{mesh_id}" p:UUID="{uuid.uuid4()}" transform="{_IDENTITY}"/>\n')
+        main.write("   </components>\n  </object>\n")
+    main.write(f' </resources>\n <build p:UUID="{uuid.uuid4()}">\n')
+    for obj_id, _, _, _, p in objects:
+        ox, oy = plate_origin(p.plate, plates, opt.bed_width, opt.bed_depth)
         # 3MF transform "m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32" (row vectors)
         m = "0 1 0 -1 0 0 0 0 1" if p.rotated else "1 0 0 0 1 0 0 0 1"
-        out.write(f'  <item objectid="{obj_id}" transform="{m} {tx:.4f} {p.y:.4f} 0" printable="1"/>\n')
-    out.write(" </build>\n</model>\n")
+        main.write(f'  <item objectid="{obj_id}" p:UUID="{uuid.uuid4()}" '
+                   f'transform="{m} {ox + p.x:.4f} {oy + p.y:.4f} 0" printable="1"/>\n')
+    main.write(" </build>\n</model>\n")
+
+    cfg = io.StringIO()
+    cfg.write('<?xml version="1.0" encoding="UTF-8"?>\n<config>\n')
+    for obj_id, mesh_id, _, faces, p in objects:
+        name = _xml_attr(meshes[pieces[p.piece]][0])
+        cfg.write(f'  <object id="{obj_id}">\n    <metadata key="name" value="{name}"/>\n'
+                  f'    <metadata key="extruder" value="1"/>\n    <metadata face_count="{faces}"/>\n'
+                  f'    <part id="{mesh_id}" subtype="normal_part">\n      <metadata key="name" value="{name}"/>\n'
+                  f'      <metadata key="matrix" value="{_IDENTITY_4X4}"/>\n'
+                  f'      <mesh_stat face_count="{faces}" edges_fixed="0" degenerate_facets="0" facets_removed="0" '
+                  f'facets_reversed="0" backwards_edges="0"/>\n    </part>\n  </object>\n')
+    for plate in range(plates):
+        cfg.write(f'  <plate>\n    <metadata key="plater_id" value="{plate + 1}"/>\n'
+                  '    <metadata key="plater_name" value=""/>\n    <metadata key="locked" value="false"/>\n')
+        for obj_id, _, _, _, p in objects:
+            if p.plate == plate:
+                cfg.write(f'    <model_instance>\n      <metadata key="object_id" value="{obj_id}"/>\n'
+                          f'      <metadata key="instance_id" value="0"/>\n'
+                          f'      <metadata key="identify_id" value="{obj_id * 10}"/>\n    </model_instance>\n')
+        cfg.write("  </plate>\n")
+    cfg.write("</config>\n")
+
+    rels = ['<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n']
+    for i, path in enumerate(files, 1):
+        rels.append(f' <Relationship Target="/{path}" Id="rel-{i}" '
+                    'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>\n')
+    rels.append("</Relationships>\n")
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml", _CONTENT_TYPES)
         z.writestr("_rels/.rels", _RELS)
-        z.writestr("3D/3dmodel.model", out.getvalue())
+        z.writestr("3D/3dmodel.model", main.getvalue())
+        z.writestr("3D/_rels/3dmodel.model.rels", "".join(rels))
+        for path, text in files.items():
+            z.writestr(path, text)
+        z.writestr("Metadata/model_settings.config", cfg.getvalue())
+        if template:
+            z.writestr("Metadata/project_settings.config", template["project_settings"])
     return buf.getvalue()
 
 
@@ -290,6 +463,8 @@ class Job:
     result_type: str = ""
     plates: int = 0
     layout: list[dict] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    template: str = ""
     started: float = field(default_factory=time.time)
     finished: float | None = None
 
@@ -368,6 +543,16 @@ def _finish_stl(job: Job) -> None:
 
 def _finish_3mf(job: Job) -> None:
     req = job.request
+    tpl = load_template() if req.plate.use_template else None
+    if tpl:
+        # the printer template defines the bed
+        req.plate.bed_width, req.plate.bed_depth = float(tpl["bed"][0]), float(tpl["bed"][1])
+        job.template = tpl["printer_settings_id"] or tpl["printer_model"] or tpl["source"]
+        job.notes.append(f"Bambu Studio project for {job.template} (bed {tpl['bed'][0]:g} x {tpl['bed'][1]:g} mm) "
+                         f"with printer settings from {tpl['source']}")
+    else:
+        job.notes.append("No Bambu printer template: Bambu Studio loads the geometry only and puts everything on one "
+                         "plate. Set a template (a project saved by Bambu Studio for your printer) to keep the plates.")
     job.progress = "Arranging items on the plate"
     meshes: list[tuple[str, Mesh]] = []
     for i, it in enumerate(req.items):
@@ -388,7 +573,7 @@ def _finish_3mf(job: Job) -> None:
     log(f"Export: {len(pieces)} piece(s) arranged on {plates} plate(s) "
         f"({req.plate.bed_width:.0f} x {req.plate.bed_depth:.0f} mm, spacing {req.plate.spacing:g} mm)")
     job.progress = "Writing the 3MF file"
-    job.result = write_3mf(meshes, pieces, placements, req.plate, req.name)
+    job.result = write_3mf(meshes, pieces, placements, req.plate, req.name, plates=plates, template=tpl)
     job.result_name = f"{safe_name(req.name)}.3mf"
     job.result_type = "model/3mf"
 
@@ -405,6 +590,8 @@ def status(job: Job) -> dict:
         "files": [name for name, _ in job.files],
         "plates": job.plates,
         "layout": job.layout,
+        "notes": job.notes,
+        "template": job.template,
         "bed": [job.request.plate.bed_width, job.request.plate.bed_depth],
         "result_name": job.result_name,
         "result_size": len(job.result) if job.result else 0,

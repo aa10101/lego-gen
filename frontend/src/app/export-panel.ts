@@ -10,7 +10,11 @@ interface ExportStatus {
   id: string; state: 'running' | 'done' | 'error'; format: 'stl' | '3mf'; progress: string;
   done_items: number; total_items: number; errors: string[]; files: string[]; plates: number;
   layout: LayoutPiece[]; bed: [number, number]; result_name: string; result_size: number; seconds: number;
+  notes: string[]; template: string;
 }
+/** Bambu Studio printer template (a project saved by Bambu Studio): printer settings + bed size. */
+interface BambuTemplate { source: string; printer_model: string; printer_settings_id: string; print_settings_id: string;
+  nozzles: number; bed: [number, number]; application: string; saved_at: string; }
 
 /** Print bed presets; the X2D bed size is not known here, set it with "Custom" if it differs. */
 const BEDS = [
@@ -44,7 +48,51 @@ export class ExportPanel {
   baseName = '';
   bedId = 'b256';
   plate = { bed_width: 256, bed_depth: 256, spacing: 6, edge_margin: 5, allow_rotation: true,
-            order: 'largest' as 'largest' | 'set', center: true, multiple_plates: true, instances: true };
+            order: 'largest' as 'largest' | 'set', center: true, multiple_plates: true, instances: true,
+            use_template: true };
+
+  readonly template = signal<BambuTemplate | null>(null);
+  readonly templateMsg = signal('');
+
+  constructor() {
+    this.json<{ template: BambuTemplate | null }>(`${API}/api/bambu-template`)
+      .then((r) => this.applyTemplate(r.template))
+      .catch(() => {});
+  }
+
+  /** The template's bed is used for the layout (the printer settings belong to that bed). */
+  private applyTemplate(t: BambuTemplate | null) {
+    this.template.set(t);
+    if (t) { this.plate.bed_width = t.bed[0]; this.plate.bed_depth = t.bed[1]; this.bedId = 'custom'; }
+  }
+
+  templateActive() {
+    return !!this.template() && this.plate.use_template;
+  }
+
+  async setTemplate(ev: Event) {
+    const input = ev.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    this.templateMsg.set(`Reading ${file.name}…`);
+    try {
+      const r = await this.json<{ template: BambuTemplate }>(
+        `${API}/api/bambu-template?filename=${encodeURIComponent(file.name)}`,
+        { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: file });
+      this.applyTemplate(r.template);
+      this.plate.use_template = true;
+      this.templateMsg.set(`Template set from ${file.name}.`);
+    } catch (e: any) {
+      this.templateMsg.set(`${e?.message ?? e}`);
+    }
+  }
+
+  async removeTemplate() {
+    await this.fetchOk(`${API}/api/bambu-template`, { method: 'DELETE' });
+    this.template.set(null);
+    this.templateMsg.set('Template removed.');
+  }
 
   readonly busy = signal(false);
   readonly status = signal<ExportStatus | null>(null);

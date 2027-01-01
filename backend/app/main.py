@@ -5,6 +5,7 @@ import tempfile
 import time
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
@@ -419,3 +420,35 @@ def export_file(job_id: str, index: int) -> Response:
         raise HTTPException(404, "File not found")
     name, data = export.file_bytes(job, index)
     return Response(data, media_type="model/stl", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+# ---- Bambu Studio printer template for 3MF exports (R13.4.8) ----
+
+MAX_TEMPLATE_BYTES = 100 * 1024 * 1024
+
+
+@app.get("/api/bambu-template")
+def bambu_template_get() -> dict:
+    """The stored printer template (printer, bed size, Bambu Studio version), or {"template": null}."""
+    return {"template": export.template_info(export.load_template())}
+
+
+@app.put("/api/bambu-template")
+async def bambu_template_put(request: Request, filename: str = "template.3mf") -> dict:
+    """Store a Bambu Studio project (.3mf) as printer template; the raw file is the request body."""
+    data = await request.body()
+    if not data:
+        raise _fail(422, "Empty file")
+    if len(data) > MAX_TEMPLATE_BYTES:
+        raise _fail(413, "Template file is larger than 100 MB")
+    try:
+        tpl = await run_in_threadpool(export.save_template, data, filename[:200])
+    except export.TemplateError as e:
+        raise _fail(422, f"Not usable as Bambu printer template: {e}")
+    return {"template": export.template_info(tpl)}
+
+
+@app.delete("/api/bambu-template", status_code=204)
+def bambu_template_delete() -> Response:
+    export.delete_template()
+    activity.log("Bambu printer template removed")
+    return Response(status_code=204)
