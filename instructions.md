@@ -87,7 +87,7 @@ R3.8.2) Parts from a bag start with the bag quantity, editor bricks with 1.
 R3.8.3) The set shows the number of items and the total number of pieces to print.
 R3.8.4) The quantity will be used when laying out print plates for 3D printing (later requirement).
 R3.9) Left panel layout
-R3.9.1) The left panel has two tabs: "Set" (set save/load and the item list with its details) and "Import from sites" (R4.8). The tab label shows the number of set items.
+R3.9.1) The left panel has three tabs: "Set" (set save/load and the item list with its details), "Import" (loading from external sites, R4.8) and "Export STL" (R13). The Set tab label shows the number of set items.
 R3.9.2) Set tab, top to bottom: set name, Save set / Load set, Select all / Unselect all / New brick, the item list, a movable splitter, and the details of the selected items.
 R3.9.3) The splitter can be dragged to change the height of the list against the details area; the height is remembered in the browser.
 R3.9.4) Only the tab contents scroll; the viewer hints and errors stay at the bottom of the panel. "Download STL" and "Same scale for all items" are in the viewer.
@@ -227,3 +227,28 @@ R11.4) .vscode/settings.json points the Python interpreter at the project venv a
 R11.5) Backend tests (pytest) cover brick geometry, part-name mapping, the database lookup and refresh behavior, the image-based reconstruction, log files and rotation limits, the time limits and the per-site browser locks.
 R11.5.1) The backend dev server reloads only on changes in backend/app (--reload-dir app), so test and data files cannot restart it.
 R11.6) README.md describes setup, run, tests and local data.
+
+### R13 STL export [done]
+R13.1) A third tab in the left panel, "Export STL", exports STL files of the set.
+R13.2) What to export
+R13.2.1) Set-based export: all items of the set.
+R13.2.2) Selection-based export: only the items selected in the set list (R3.10); not available while nothing is selected.
+R13.2.3) Both options show the number of items and pieces; every item is exported as many times as its quantity (R3.8).
+R13.3) Format 1: individual STL files into a folder
+R13.3.1) One STL file per piece, named "<item name>_<n>.stl" with n = 1 .. quantity (e.g. quantity 3 gives _1, _2 and _3).
+R13.3.2) Characters that are not allowed in file names are replaced; items with the same name get " (2)", " (3)" ... so no file is overwritten.
+R13.3.3) The folder is chosen when Export is clicked (folder picker, Chrome/Edge); browsers without a folder picker get a ZIP file with the same files.
+R13.4) Format 2: one .3mf file, a plate set for 3D printing
+R13.4.1) All pieces are arranged on the print bed and saved as one standard 3MF file (millimeters), which Bambu Studio, Orca Slicer and PrusaSlicer open.
+R13.4.2) Bambu Studio-like options: printer bed preset or custom bed size (X, Y), distance between items, edge margin, arrange order (largest first or set order), allow 90 degree rotation, center the items on the plate, use more plates when the items do not fit, copies share one object.
+R13.4.3) Defaults: 256 x 256 mm bed, 6 mm between items, 5 mm edge margin, rotation on, centered, more plates on, shared objects on. The bed size of the Bambu Lab X2D is to be confirmed and set with "Custom size" if it differs.
+R13.4.4) Items keep their print orientation (studs up) and stand on the bed (z = 0); items that do not fit the bed even when rotated are reported.
+R13.4.5) Additional plates are placed beside the first plate in the file (20 % of the bed width apart); Bambu Studio's own plate assignment is not written (not verified), so extra plates may need "Arrange" in the slicer.
+R13.4.6) After the export the tab shows a preview of each plate with the placed pieces (rotated pieces lighter).
+R13.4.7) Slicer settings (layer height, infill, supports, filament) are not part of the export; they are set in the slicer.
+R13.5) Where the models come from
+R13.5.1) Editable items: their parametric STL (from the DB when already generated with the same parameters).
+R13.5.2) Read-only items: the LDraw STL from the DB, fetched from the LDraw site if missing; parts without an LDraw model use their image-based model.
+R13.5.3) Items that cannot be built are skipped and listed in the result; the rest is still exported.
+R13.6) The export runs as a background job on the backend (a whole set can take longer than the 20 s request limit): the UI polls it (each request under 20 s), shows progress and the result, and the activity panel shows one running "export" entry with the backend steps.
+R13.7) One export holds at most 2000 pieces; the backend keeps the last 5 export results in memory.

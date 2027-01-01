@@ -6,7 +6,10 @@
         Set ({{ items().length }})
       </button>
       <button role="tab" [class.active]="tab() === 'import'" [attr.aria-selected]="tab() === 'import'" (click)="tab.set('import')">
-        Import from sites
+        Import
+      </button>
+      <button role="tab" [class.active]="tab() === 'export'" [attr.aria-selected]="tab() === 'export'" (click)="tab.set('export')">
+        Export STL
       </button>
     </nav>
   </header>
@@ -229,6 +232,13 @@
         }
       }
       @if (importError()) { <p class="error">{{ importError() }}</p> }
+    </section>
+  }
+
+  <!-- ===================== Tab 3: STL export ===================== -->
+  @if (tab() === 'export') {
+    <section class="tab import-tab" role="tabpanel">
+      <app-export-panel [items]="items()" [selected]="selectedItems()" [setName]="setName()" [defaults]="defaultsSig()" />
     </section>
   }
 

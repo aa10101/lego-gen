@@ -50,6 +50,19 @@ export class ActivityService {
     });
   }
 
+  /**
+   * A long-running task (e.g. an export job) shown as one running entry with a live timer;
+   * keeps the backend steps streaming into the panel until the returned function is called.
+   */
+  task(label: string): (ok: boolean) => void {
+    const id = this.begin('JOB', label);
+    let done = false;
+    return (ok: boolean) => {
+      if (!done) this.end(id, ok ? 'ok' : 'error');
+      done = true;
+    };
+  }
+
   begin(method: string, url: string): number {
     const id = ++this.seq;
     const t = Date.now();

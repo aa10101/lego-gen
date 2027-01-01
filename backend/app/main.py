@@ -13,7 +13,7 @@ from .logging_setup import setup_logging
 
 setup_logging()
 
-from . import activity, reconstruct, scraper, store  # noqa: E402  (after logging is configured)
+from . import activity, export, reconstruct, scraper, store  # noqa: E402  (after logging is configured)
 from .brick import BrickParams, brick_to_stl  # noqa: E402
 from .parts import params_for_part  # noqa: E402
 
@@ -126,18 +126,15 @@ def defaults() -> dict:
     return BrickParams().model_dump()
 
 
-@app.post("/api/brick.stl")
-def brick_stl(p: BrickParams, part_id: str | None = None, refresh: bool = False) -> Response:
-    """Parametric STL. With part_id the result is stored in / served from the DB."""
-    name = f"{part_id + '_' if part_id else ''}brick_{p.studs_x}x{p.studs_y}_{p.plates_high}p.stl"
+def _parametric(p: BrickParams, part_id: str | None, refresh: bool = False) -> tuple[bytes, str, str | None]:
+    """Parametric STL (data, source 'db'|'live', saved_at). With part_id it is cached in the DB
+    per part and per set of parameters."""
     variant = store.params_variant(p.model_dump())
-    if part_id:
-        _check_part_id(part_id)
-        if not refresh:
-            row = store.get_stl(part_id, "parametric", variant)
-            if row and row["status"] == "ok":
-                activity.log(f"Parametric STL for {part_id} loaded from DB (saved {row['updated_at']})", "ok")
-                return _stl_response(row["stl"], name, "db", row["updated_at"])
+    if part_id and not refresh:
+        row = store.get_stl(part_id, "parametric", variant)
+        if row and row["status"] == "ok":
+            activity.log(f"Parametric STL for {part_id} loaded from DB (saved {row['updated_at']})", "ok")
+            return row["stl"], "db", row["updated_at"]
     activity.log(f"Generating parametric STL {p.studs_x}x{p.studs_y}, {p.plates_high} plate(s) high")
     data = _stl_bytes(p)
     activity.log(f"Parametric STL ready ({len(data) // 1024} KB)", "ok")
@@ -145,7 +142,17 @@ def brick_stl(p: BrickParams, part_id: str | None = None, refresh: bool = False)
     if part_id:
         saved = store.put_stl(part_id, "parametric", data, variant, meta=p.model_dump())
         activity.log(f"Saved parametric STL for {part_id} to DB", "ok")
-    return _stl_response(data, name, "live", saved)
+    return data, "live", saved
+
+
+@app.post("/api/brick.stl")
+def brick_stl(p: BrickParams, part_id: str | None = None, refresh: bool = False) -> Response:
+    """Parametric STL. With part_id the result is stored in / served from the DB."""
+    name = f"{part_id + '_' if part_id else ''}brick_{p.studs_x}x{p.studs_y}_{p.plates_high}p.stl"
+    if part_id:
+        _check_part_id(part_id)
+    data, source, saved = _parametric(p, part_id, refresh)
+    return _stl_response(data, name, source, saved)
 
 
 @app.get("/api/lego-sets/{number}")
@@ -332,3 +339,83 @@ def image_model(part_id: str, name: str = "", refresh: bool = False) -> dict:
     saved = store.put_stl(part_id, "image", data, meta=meta)
     activity.log(f"Saved image-based model for {part_id} to DB ({len(data) // 1024} KB STL)", "ok")
     return {**meta, "source": "live", "saved_at": saved}
+
+
+# ---- STL export: individual STL files or one 3MF plate file (R13) ----
+
+
+def _export_stl_for(item: export.ExportItem) -> bytes:
+    """The STL of one set item, as the viewer would show it.
+
+    Parametric items: generated (cached in the DB per part + parameters). Read-only items: the LDraw
+    model from the DB, fetched if missing; parts without an LDraw model use the image-based model.
+    """
+    if item.kind == "parametric":
+        if item.partId:
+            _check_part_id(item.partId)
+        try:
+            p = BrickParams(**{**BrickParams().model_dump(), **(item.params or {})})
+        except ValueError as e:
+            raise ValueError(f"invalid parameters: {e}") from e
+        data, _, _ = _parametric(p, item.partId)
+        return data
+    if not item.partId:
+        raise ValueError("read-only item without part id")
+    _check_part_id(item.partId)
+    row = store.get_stl(item.partId, "ldraw")
+    if row and row["status"] == "ok":
+        return row["stl"]
+    if not (row and row["status"] == "missing"):
+        try:
+            data = scraper.get_ldraw_stl(item.partId)
+            store.put_stl(item.partId, "ldraw", data)
+            return data
+        except scraper.NotInLdraw:
+            store.put_stl(item.partId, "ldraw", None, status="missing")
+    img = store.get_stl(item.partId, "image")
+    if img and img["status"] == "ok":
+        activity.log(f"Export: {item.partId} has no LDraw model, using the image-based model", "warn")
+        return img["stl"]
+    raise ValueError("no LDraw model and no image-based model yet (open it once with 'From image')")
+
+
+@app.post("/api/export")
+def export_start(req: export.ExportRequest) -> dict:
+    """Start an export job; poll GET /api/export/{id} for progress and the result."""
+    try:
+        job = export.start(req, _export_stl_for)
+    except ValueError as e:
+        raise _fail(422, str(e))
+    return export.status(job)
+
+
+def _job(job_id: str) -> export.Job:
+    job = export.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Export job not found (it may have expired)")
+    return job
+
+
+@app.get("/api/export/{job_id}")
+def export_status(job_id: str) -> dict:
+    return export.status(_job(job_id))
+
+
+@app.get("/api/export/{job_id}/download")
+def export_download(job_id: str) -> Response:
+    """The finished export: a ZIP of STL files, or the 3MF file."""
+    job = _job(job_id)
+    if job.state != "done" or job.result is None:
+        raise HTTPException(409, f"Export is {job.state}")
+    return Response(job.result, media_type=job.result_type,
+                    headers={"Content-Disposition": f'attachment; filename="{job.result_name}"'})
+
+
+@app.get("/api/export/{job_id}/files/{index}")
+def export_file(job_id: str, index: int) -> Response:
+    """One STL file of a finished STL export (the UI writes them into the chosen folder)."""
+    job = _job(job_id)
+    if job.state != "done" or not 0 <= index < len(job.files):
+        raise HTTPException(404, "File not found")
+    name, data = export.file_bytes(job, index)
+    return Response(data, media_type="model/stl", headers={"Content-Disposition": f'attachment; filename="{name}"'})

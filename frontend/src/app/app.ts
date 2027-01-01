@@ -12,6 +12,7 @@ import { ClientLogService } from './client-log.service';
 import { clickSelect, fieldState } from './selection';
 import { Params, SetItem } from './model';
 import { SelectionThumbs } from './selection-thumbs';
+import { ExportPanel } from './export-panel';
 
 
 interface LegoSet {
@@ -54,7 +55,7 @@ interface Field {
 
 @Component({
   selector: 'app-root',
-  imports: [FormsModule, ActivityPanel, SelectionThumbs],
+  imports: [FormsModule, ActivityPanel, SelectionThumbs, ExportPanel],
   styleUrl: './app.css',
   templateUrl: './app.html',
 })
@@ -93,7 +94,7 @@ export class App implements AfterViewInit, OnDestroy {
   readonly items = signal<SetItem[]>([]);
 
   // ---- left panel ----
-  readonly tab = signal<'set' | 'import'>('set');
+  readonly tab = signal<'set' | 'import' | 'export'>('set');
   /** Selected set items in the order they were selected; [0] is the primary item. */
   readonly selection = signal<string[]>([]);
   readonly primaryId = computed(() => this.selection()[0] ?? null);
